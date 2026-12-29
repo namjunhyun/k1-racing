@@ -225,10 +225,11 @@ class K1:
     """K1 한 대와 콘, 움직이는 상대가 있는 세계."""
 
     def __init__(self, cones=(), rivals=0, policy="walk_natural", payload=PAYLOAD_KG, friction=None, pose=(0, 0, 0),
-                 rough=0.0, seed=0, payload_pos=PAYLOAD_POS):
+                 rough=0.0, seed=0, payload_pos=PAYLOAD_POS, venue=None):
         spec = mujoco.MjSpec.from_file(str(ASSETS / MODEL))
         if rough:
             bumps(spec, rough, seed)
+        ground = venue(spec) if venue else None
         if payload:
             r = 0.05
             i = 0.4 * payload * r * r
@@ -237,7 +238,7 @@ class K1:
             box.add_geom(type=mujoco.mjtGeom.mjGEOM_CYLINDER, size=[0.05, 0.043, 0], contype=0, conaffinity=0,
                          density=0, rgba=[.1, .1, .1, 1], group=2)
         for k, (x, y, r) in enumerate(cones):
-            body = spec.worldbody.add_body(name=f"cone{k}", pos=[x, y, 0])
+            body = spec.worldbody.add_body(name=f"cone{k}", pos=[x, y, ground.height(x, y) if ground else 0])
             body.add_geom(name=f"cone{k}", type=mujoco.mjtGeom.mjGEOM_CYLINDER, size=[r, 0.35, 0], pos=[0, 0, 0.35],
                           rgba=[1, .4, 0, 1])
         for k in range(rivals):
@@ -268,8 +269,12 @@ class K1:
         foot = min(self._lowest(g) for g in range(m.ngeom)
                    if m.geom_contype[g] and "ankle_roll" in m.body(m.geom_bodyid[g]).name)
         self.data.qpos[2] -= foot - 0.002 - rough / 2  # 튀어나온 곳에 발이 박히지 않게
+        if ground:  # 발밑에서 가장 높은 곳
+            near = np.linspace(-0.3, 0.3, 7)
+            self.data.qpos[2] += ground.height(*np.meshgrid(x + near, y + near)).max()
         mujoco.mj_forward(m, self.data)
         self.touched = False
+        self.on_physics = None
         self.mode, self.mode_t = "Velocity", 0.0
         self.getup = None
 
@@ -307,19 +312,20 @@ class K1:
     def move_rival(self, k, x, y):
         self.data.mocap_pos[k] = [x, y, 0.7]
 
-    def scan(self, rng, noise=0.02, drop=0.03):
-        """라이다 한 바퀴. 센서 좌표의 점(N, 3)을 돌려준다.
+    def scan(self, rng, noise=0.02, drop=0.03, rays=RAYS):
+        """라이다 한 바퀴. 센서 좌표의 점(N, 3)을 돌려준다. rays로 일부만 쏠 수 있다.
 
         ponytail: 한 바퀴를 한순간에 찍는다. 실물은 0.1초 동안 돌므로 움직임 보정이 필요하다.
         로봇 자기 몸은 보지 않는다. 실물에서는 가까운 점을 지운다.
         """
-        d, n = self.data, len(RAYS)
+        d, n = self.data, len(rays)
         rot = d.body("payload").xmat.reshape(3, 3)
         hit, dist = np.zeros(n, np.int32), np.zeros(n)
-        mujoco.mj_multiRay(self.model, d, d.body("payload").xpos, (RAYS @ rot.T).ravel(),
+        mujoco.mj_multiRay(self.model, d, d.body("payload").xpos, (rays @ rot.T).ravel(),
                            np.array([1, 0, 0, 0, 0, 0], np.uint8), True, -1, hit, dist, None, n, 30.0)
         ok = (hit >= 0) & (rng.random(n) > drop)
-        return RAYS[ok] * (dist[ok] + rng.normal(0, noise, ok.sum()))[:, None]
+        self.scan_hit = ok
+        return rays[ok] * (dist[ok] + rng.normal(0, noise, ok.sum()))[:, None]
 
     def set_mode(self, mode):
         """K1의 모드 전환. 못 바꾸면 지금 모드에 남는다."""
@@ -358,4 +364,6 @@ class K1:
             torque = kp * (target - d.qpos[self.qadr]) - kd * d.qvel[self.vadr]
             d.ctrl[self.act] = np.clip(torque, -self.limit, self.limit)
             mujoco.mj_step(self.model, d)
+            if self.on_physics:
+                self.on_physics()
         self.touched = any(a in self.things or b in self.things for a, b in d.contact.geom[: d.ncon])
