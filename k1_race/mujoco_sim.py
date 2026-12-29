@@ -14,6 +14,8 @@ import tempfile
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
+import numpy as np
+
 from .core import RaceCore, load_robot
 from .mujoco_k1 import K1, PAYLOAD_KG
 from .sim import ROBOT, Sim, demo_track, run_panel
@@ -85,8 +87,16 @@ def race(job):
                 "lap_times": [round(t, 1) for t in core.laps.times]}
 
 
+def mujoco_png(path, pixels):
+    import subprocess
+    h, w, _ = pixels.shape
+    subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}",
+                    "-i", "-", str(path)], input=pixels.tobytes(), check=True)
+
+
 def video(path, seed, vmax):
-    """한 바퀴를 따라가며 찍는다."""
+    """한 바퀴를 따라가며 찍는다. 같은 이름의 .json(주행 기록)과 .png(위에서 본 사진)도 남긴다."""
+    import json
     import subprocess
 
     import mujoco
@@ -104,7 +114,29 @@ def video(path, seed, vmax):
         ff = subprocess.Popen(
             ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", "25",
              "-i", "-", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "24", str(path)], stdin=subprocess.PIPE)
-        count = [0]
+        count, trace, events = [0], [], []
+        track = sim.world
+        arc = [k * track.length / 156 for k in range(157)]
+        edges = [[track.to_xy(q, d) for q in arc] for d in (track.width_left, -track.width_right)]
+        eye = np.eye(3).ravel()
+
+        def mark(scene, kind, size, pos, rgba, ends=None):
+            if scene.ngeom < scene.maxgeom:
+                geom = scene.geoms[scene.ngeom]
+                mujoco.mjv_initGeom(geom, kind, size, pos, eye, rgba)
+                if ends:
+                    mujoco.mjv_connector(geom, kind, .04, *ends)
+                scene.ngeom += 1
+
+        def paint(scene, reach):
+            """트랙 경계와 지금 고른 경로를 바닥에 그린다."""
+            for line in edges:
+                for a, b in zip(line, line[1:]):
+                    if math.dist(a, sim.k1.data.qpos[:2]) < reach:
+                        mark(scene, mujoco.mjtGeom.mjGEOM_CAPSULE, [.04, 0, 0], [0, 0, 0], [1, 1, 1, 1],
+                             ([*a, .02], [*b, .02]))
+            for x, y in (sim.core.plan.path if sim.core.plan else [])[::2]:
+                mark(scene, mujoco.mjtGeom.mjGEOM_SPHERE, [.05, 0, 0], [x, y, .03], [.3, 1, .4, 1])
 
         def draw():
             count[0] += 1
@@ -114,19 +146,27 @@ def video(path, seed, vmax):
             turn = (math.degrees(sim.k1.yaw) - cam.azimuth + 180) % 360 - 180
             cam.azimuth += 0.03 * turn
             renderer.update_scene(sim.k1.data, cam, options)
-            scene = renderer.scene
-            plan = sim.core.plan.path if sim.core.plan else []
-            for x, y in plan[::2]:  # 고른 경로를 바닥에 점으로 보여 준다
-                if scene.ngeom < scene.maxgeom:
-                    mujoco.mjv_initGeom(scene.geoms[scene.ngeom], mujoco.mjtGeom.mjGEOM_SPHERE, [.05, 0, 0],
-                                        [x, y, .03], [1, 0, 0, 0, 1, 0, 0, 0, 1], [.3, 1, .4, 1])
-                    scene.ngeom += 1
+            paint(renderer.scene, 25)
             ff.stdin.write(renderer.render().tobytes())
         sim.on_policy_step = draw
         sim.step()
         sim.core.start()
+        top = mujoco.MjvCamera()
+        top.lookat[:], top.distance, top.elevation, top.azimuth = [0, 0, 0], 27, -58, 90
         while sim.now < 150 and sim.step().state != "SAFE_STOP" and sim.tilt < 1:
-            pass
+            plan = sim.core.plan
+            if len(trace) <= sim.now * 5:
+                rival = sim.world.to_xy(*sim.rivals[0][:2])
+                trace.append([round(float(q), 2) for q in (sim.now, sim.x, sim.y, sim.v, *rival)])
+            if not events or events[-1][1] != plan.mode:
+                events.append([round(sim.now, 2), plan.mode])
+            if abs(sim.now - 12) < 0.026 and not Path(path).with_suffix(".png").exists():
+                renderer.update_scene(sim.k1.data, top, options)
+                paint(renderer.scene, 99)
+                mujoco_png(Path(path).with_suffix(".png"), renderer.render())
+        Path(path).with_suffix(".json").write_text(json.dumps(
+            {"trace": trace, "events": events, "cones": [[round(float(q), 2) for q in c] for c in sim.cones],
+             "edges": [[[round(float(q), 2) for q in p] for p in line] for line in edges]}))
         ff.stdin.close()
         ff.wait()
         sim.core.close()
