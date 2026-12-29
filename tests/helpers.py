@@ -22,8 +22,8 @@ def drive(track, robot, cones=(), bots=(), seconds=30.0, s0=0.0, d0=0.0, planner
         v += max(-robot["decel"] * DT, min(robot["accel"] * DT, plan.vx - v))
         w += (plan.wz - w) * 0.3
         yaw += w * DT
-        x += v * math.cos(yaw) * DT
-        y += v * math.sin(yaw) * DT
+        x += (v * math.cos(yaw) - plan.vy * math.sin(yaw)) * DT
+        y += (v * math.sin(yaw) + plan.vy * math.cos(yaw)) * DT
         room = min((math.hypot(o.x - x, o.y - y) - o.r - robot["body_radius"] for o in obstacles), default=9.0)
         s, d = track.project((x, y))
         log.append({"t": k * DT, "s": s, "d": d, "v": v, "mode": plan.mode, "room": room,

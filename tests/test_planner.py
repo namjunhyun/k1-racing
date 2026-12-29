@@ -101,3 +101,29 @@ def test_faces_wrong_way_turns_in_place(track, robot):
     x, y = track.to_xy(5)
     plan = Planner(track, robot).plan(x, y, float(track.heading(5)) + math.pi * 0.9, 0.0, [])
     assert plan.vx <= 0.1 and abs(plan.wz) > 0.5
+
+
+@pytest.mark.parametrize("d0", [-0.1, 0.0, 0.2])
+def test_escapes_when_standing_right_at_a_cone(track, robot, d0):
+    log = drive(track, robot, cones=[(10, 0.1, 0.2)], seconds=25, s0=9.2, d0=d0)
+    assert progress(track, log) > 5
+    assert min(r["room"] for r in log) > 0.05
+
+
+def test_keeps_its_side_close_to_a_cone(track, robot):
+    """상대 속도 잡음 때문에 콘 앞에서 좌우를 번복하면 콘 정면으로 간다."""
+    import math
+    import random
+    allow_passing(track)
+    rng = random.Random(0)
+    planner = Planner(track, robot)
+    sides = []
+    for k in range(40):
+        s = 7.0 + 0.03 * k
+        x, y = track.to_xy(s, -0.75)
+        h = float(track.heading(11))
+        v = 0.46 + rng.gauss(0, 0.05)
+        obs = [Obstacle(*track.to_xy(9.5, 0.2)), Obstacle(*track.to_xy(10.2 + 0.02 * k, -1.6), v * math.cos(h),
+                                                          v * math.sin(h), 0.35)]
+        sides.append(planner.plan(x, y, float(track.heading(s)), 0.6, obs).d_target > 0.2)
+    assert len(set(sides)) == 1

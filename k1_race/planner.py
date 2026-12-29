@@ -14,6 +14,8 @@ STEP = 0.2           # 경로 점 간격 [m]
 LATERAL_ACCEL = 1.0  # [m/s^2]
 FOLLOW_GAP = 1.2     # 몸통 사이 목표 간격 [m]
 PASS_MARGIN = 1.5    # 추월 후 앞서야 하는 거리 [m]
+SIDESTEP = 0.2       # 막혔을 때 옆걸음 속도 [m/s]
+COMMIT_GAP = 4.0     # 이보다 가까운 정지 장애물 앞에서는 피하는 쪽을 바꾸지 않는다 [m]
 
 
 @dataclass
@@ -33,11 +35,12 @@ class Obstacle:
 class Plan:
     vx: float
     wz: float
-    mode: str                 # track | avoid | follow | overtake | blocked
+    mode: str                 # track | avoid | follow | overtake | sidestep | blocked
     path: list = field(default_factory=list)
     d_target: float = 0.0
     s: float = 0.0
     d: float = 0.0
+    vy: float = 0.0
 
 
 class Planner:
@@ -95,7 +98,9 @@ class Planner:
                 free = self._free_length(pts, ds, max(cap, 0.3), obs, sec["clearance"], d, d_t, (x, y))
                 last = d_t if self._target is None else self._target
                 cost = (3.0 * (horizon - free) + abs(d_t - sec["d_offset"]) + 0.6 * abs(d_t - last)
-                        + (0.2 if blend == 1.2 else 0.0))
+                        + (0.2 if blend == 1.2 else 0.0)
+                        + sum(8.0 for o, gap, od in obs if o.speed <= MOVING and 0 < gap < COMMIT_GAP
+                              and (last - od) * (d_t - od) < 0))
                 if best is None or cost < best[0] - 1e-9:
                     best = (cost, d_t, pts, free)
         _, d_t, pts, free = best
@@ -103,6 +108,10 @@ class Planner:
         if free < horizon - 1e-6:
             cap = min(cap, math.sqrt(2 * 0.5 * self.robot["decel"] * max(0.0, free - 0.3)))
         if cap < 0.05:
+            if not following and v < 0.1:
+                step = self._sidestep(s, d, yaw, targets, obs, sec["clearance"])
+                if step:
+                    return step
             return Plan(0.0, 0.0, "follow" if following else "blocked", pts.tolist(), d_t, s, d)
 
         vx, wz = self._steer(x, y, yaw, cap, pts, sec["lookahead"])
@@ -113,6 +122,30 @@ class Planner:
         else:
             mode = "avoid" if abs(d_t - sec["d_offset"]) > 0.1 else "track"
         return Plan(vx, wz, mode, pts.tolist(), d_t, s, d)
+
+    def _sidestep(self, s, d, yaw, targets, obs, clearance):
+        """콘 바로 앞에 섰을 때 옆걸음으로 빠질 자리. 없으면 None."""
+        tr = self.track
+        ds = np.arange(0.0, 2.0 + STEP / 2, STEP)
+        here = tr.to_xy(s, d)
+        for d_t in sorted(targets, key=lambda q: abs(q - d)):
+            if abs(d_t - d) < 0.05:
+                continue
+            slide = tr.to_xy(np.full(12, s), np.linspace(d, d_t, 12))
+            clear = all(
+                (np.hypot(slide[:, 0] - o.x, slide[:, 1] - o.y)
+                 >= min(o.r + self.robot["body_radius"] + HARD_MARGIN,
+                        math.hypot(o.x - here[0], o.y - here[1]) - 0.02)).all() for o, _, _ in obs)
+            ahead = tr.to_xy(s + ds, np.full(len(ds), d_t))
+            if clear and self._free_length(ahead, ds, 0.3, obs, clearance, d_t, d_t, slide[-1]) >= 1.5:
+                heading = float(tr.heading(s))
+                error = (heading - yaw + math.pi) % (2 * math.pi) - math.pi
+                side = math.copysign(SIDESTEP, d_t - d)
+                limit = 0.5 * self.robot["wz_max"]
+                self._target = d_t
+                return Plan(max(0.0, -side * math.sin(error)), float(np.clip(error, -limit, limit)), "sidestep",
+                            slide.tolist(), d_t, s, d, side * math.cos(error))
+        return None
 
     def _speed_cap(self, s, s_path, ds, sec):
         """이 구간의 상한. 앞의 느린 구간과 굽은 길은 미리 감속한다."""
@@ -160,7 +193,7 @@ class Planner:
             hard = o.r + body + HARD_MARGIN
             now = math.hypot(o.x - here[0], o.y - here[1])
             # 이미 여유 안쪽이면 더 가까워지지만 않으면 된다. 아니면 콘 옆에서 멈춰 버린다.
-            need = max(hard, min(hard - HARD_MARGIN + clearance, now - 0.02))
+            need = min(max(hard, min(hard - HARD_MARGIN + clearance, now - 0.02)), now - 0.02)
             if gap < -0.3:
                 # 뒤쪽 물체 때문에 멈추지는 않는다. 그 앞으로 끼어드는 것만 막는다.
                 if o.speed > MOVING and gap > -PASS_MARGIN and abs(d - od) >= hard > abs(d_t - od):
