@@ -50,6 +50,20 @@ def swing_foot_clearance(env, asset_cfg, target_height, std, tanh_mult):
     return torch.exp(-torch.sum(error * moving, dim=1) / std)
 
 
+def raise_top_speed(env, env_ids, limit, step=0.1, enough=0.7):
+    """전진 속도를 잘 따라오면 최고 속도 명령을 조금씩 올린다.
+
+    학습을 시작할 때 내보내는 sim2real.yaml에는 처음 범위가 적힌다. 배포 전에 실제 도달한 값으로 고친다.
+    """
+    speed = env.command_manager.get_term("base_velocity").cfg.ranges
+    if env.common_step_counter % env.max_episode_length == 0 and env.common_step_counter > 0:
+        name = "track_lin_vel_xy_exp"
+        got = torch.mean(env.reward_manager._episode_sums[name][env_ids]) / env.max_episode_length_s
+        if got > enough * env.reward_manager.get_term_cfg(name).weight:
+            speed.lin_vel_x = (speed.lin_vel_x[0], min(limit, speed.lin_vel_x[1] + step))
+    return speed.lin_vel_x[1]
+
+
 @configclass
 class K1RaceGroundEnvCfg(K1Rev3FlatEnvCfg):
     def __post_init__(self):
@@ -80,6 +94,7 @@ class K1RaceGroundEnvCfg(K1Rev3FlatEnvCfg):
 
         speed = self.commands.base_velocity.ranges
         speed.lin_vel_x, speed.lin_vel_y, speed.ang_vel_z = (-0.5, 1.5), (-0.3, 0.3), (-1.0, 1.0)
+        self.curriculum.top_speed = CurriculumTermCfg(func=raise_top_speed, params={"limit": 2.5})
 
 
 @configclass
