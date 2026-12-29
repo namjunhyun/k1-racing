@@ -1,0 +1,103 @@
+import pytest
+
+from helpers import drive, progress
+from k1_race.planner import Obstacle, Planner
+from k1_race.track import Track
+
+
+def allow_passing(track, side="auto"):
+    track.overtake_sectors[0].update(allow=True, side=side)
+
+
+def test_follows_center_line(track, robot):
+    log = drive(track, robot, seconds=60)
+    assert max(abs(r["d"]) for r in log) < 0.2
+    assert progress(track, log) > 55
+    assert {r["mode"] for r in log} == {"track"}
+
+
+def test_recovers_from_offset_start(track, robot):
+    log = drive(track, robot, seconds=15, d0=1.2)
+    assert abs(log[-1]["d"]) < 0.15
+
+
+@pytest.mark.parametrize("d", [-0.4, 0.0, 0.4])
+def test_passes_cone_with_clearance(track, robot, d):
+    log = drive(track, robot, cones=[(10, d, 0.2)], seconds=25)
+    assert progress(track, log) > 14
+    assert min(r["room"] for r in log) > 0.4
+    assert "avoid" in {r["mode"] for r in log}
+
+
+def test_slalom(track, robot):
+    log = drive(track, robot, cones=[(8, 0.5, 0.2), (12, -0.5, 0.2), (16, 0.5, 0.2)], seconds=35)
+    assert progress(track, log) > 20
+    assert min(r["room"] for r in log) > 0.05
+    assert max(abs(r["d"]) for r in log) < 2.0 - robot["body_radius"] + 0.1
+
+
+def test_wall_of_cones_stops_without_contact(track, robot):
+    wall = [(10, d / 10, 0.2) for d in range(-20, 21, 5)]
+    log = drive(track, robot, cones=wall, seconds=30)
+    assert log[-1]["v"] == 0 and log[-1]["mode"] == "blocked"
+    assert min(r["room"] for r in log) > 0.05
+
+
+def test_follows_where_passing_is_not_allowed(track, robot):
+    log = drive(track, robot, bots=[(4, 0, 0.5)], seconds=40)
+    assert log[-1]["mode"] == "follow"
+    assert log[-1]["v"] == pytest.approx(0.5, abs=0.1)
+    assert all(b["bots"][0] > progress(track, log[: i + 1]) for i, b in enumerate(log) if i % 100 == 0)
+    assert min(r["room"] for r in log) > 0.5
+
+
+@pytest.mark.parametrize("side", ["auto", "left", "right"])
+def test_overtakes_where_allowed(track, robot, side):
+    allow_passing(track, side)
+    log = drive(track, robot, bots=[(4, 0, 0.5)], seconds=35)
+    assert progress(track, log) > log[-1]["bots"][0] + 1
+    assert min(r["room"] for r in log) > 0.2
+    beside = [r["d"] for r in log if abs(float(track.delta(r["s"], r["bots"][0]))) < 0.3]
+    if side != "auto":
+        assert beside and all((d > 0) == (side == "left") for d in beside)
+
+
+def test_does_not_start_pass_without_advantage(track, robot):
+    allow_passing(track)
+    log = drive(track, robot, bots=[(4, 0, 1.05)], seconds=30)
+    assert "overtake" not in {r["mode"] for r in log}
+
+
+def test_does_not_start_pass_that_cannot_finish(track, robot):
+    d = track.to_dict()
+    base = d["overtake_sectors"][0]
+    d["overtake_sectors"] = [{**base, "allow": True}, {**base, "allow": False, "start_xy": track.to_xy(5).tolist()}]
+    log = drive(Track.from_dict(d, 1.5), robot, bots=[(4, 0, 0.5)], seconds=20)
+    assert "overtake" not in {r["mode"] for r in log}
+
+
+def test_robot_behind_does_not_stop_us(track, robot):
+    planner = Planner(track, robot)
+    x, y = track.to_xy(10)
+    bx, by = track.to_xy(8.8)
+    h = float(track.heading(10))
+    import math
+    plan = planner.plan(x, y, h, 1.0, [Obstacle(bx, by, 1.4 * math.cos(h), 1.4 * math.sin(h), 0.35)])
+    assert plan.vx > 0.9
+
+
+def test_slows_before_slow_sector(track, robot):
+    d = track.to_dict()
+    base = d["speed_sectors"][0]
+    d["speed_sectors"] = [base, {**base, "v_max": 0.3, "start_xy": track.to_xy(15).tolist()}]
+    slow = Track.from_dict(d, 1.5)
+    log = drive(slow, robot, seconds=30)
+    entry = next(r for r in log if r["s"] >= 15.05)
+    assert entry["v"] <= 0.45
+
+
+def test_faces_wrong_way_turns_in_place(track, robot):
+    import math
+    x, y = track.to_xy(5)
+    plan = Planner(track, robot).plan(x, y, float(track.heading(5)) + math.pi * 0.9, 0.0, [])
+    assert plan.vx <= 0.1 and abs(plan.wz) > 0.5

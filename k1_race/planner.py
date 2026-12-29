@@ -1,0 +1,187 @@
+"""기준 경로 추종, 장애물 회피, 따라가기, 추월.
+
+옆 치우침이 다른 후보 경로를 만들고, 각 후보가 어디까지 비어 있는지 잰다.
+속도는 항상 그 빈 거리 안에서 멈출 수 있는 값으로 제한한다.
+"""
+import math
+from dataclasses import dataclass, field
+
+import numpy as np
+
+MOVING = 0.15        # 이보다 빠르면 움직이는 로봇으로 본다 [m/s]
+HARD_MARGIN = 0.05   # 어떤 경우에도 침범하지 않는 여유 [m]
+STEP = 0.2           # 경로 점 간격 [m]
+LATERAL_ACCEL = 1.0  # [m/s^2]
+FOLLOW_GAP = 1.2     # 몸통 사이 목표 간격 [m]
+PASS_MARGIN = 1.5    # 추월 후 앞서야 하는 거리 [m]
+
+
+@dataclass
+class Obstacle:
+    x: float
+    y: float
+    vx: float = 0.0
+    vy: float = 0.0
+    r: float = 0.2
+
+    @property
+    def speed(self):
+        return math.hypot(self.vx, self.vy)
+
+
+@dataclass
+class Plan:
+    vx: float
+    wz: float
+    mode: str                 # track | avoid | follow | overtake | blocked
+    path: list = field(default_factory=list)
+    d_target: float = 0.0
+    s: float = 0.0
+    d: float = 0.0
+
+
+class Planner:
+    def __init__(self, track, robot):
+        self.track, self.robot = track, robot
+        self.reset()
+
+    def reset(self):
+        self._s = None
+        self._target = None
+        self._passing = False
+
+    def plan(self, x, y, yaw, v, obstacles):
+        tr, body = self.track, self.robot["body_radius"]
+        s, d = tr.project((x, y), self._s)
+        self._s = s
+        sec, over = tr.speed_sector(s), tr.overtake_sector(s)
+        v = max(0.0, v)
+        horizon = float(np.clip(4.0 * v, 5.0, 10.0))
+        horizon = min(horizon, tr.length * 0.45)
+        ds = np.arange(0.0, horizon + STEP / 2, STEP)
+        s_path = s + ds
+        cap = self._speed_cap(s, s_path, ds, sec)
+
+        obs = []
+        for o in obstacles:
+            os_, od = tr.project((o.x, o.y))
+            gap = float(tr.delta(os_, s))
+            if abs(od) > max(tr.width_left, tr.width_right) + o.r or not -3.0 < gap < horizon + 1.0:
+                continue
+            obs.append((o, gap, od))
+
+        # 앞에서 같은 방향으로 가는 가장 가까운 로봇
+        lead = None
+        for o, gap, od in obs:
+            along = o.vx * math.cos(tr.heading(s + gap)) + o.vy * math.sin(tr.heading(s + gap))
+            if o.speed > MOVING and along > 0 and gap > -PASS_MARGIN and (lead is None or gap < lead[1]):
+                lead = (o, gap, od, along)
+        overtaking = lead is not None and self._may_pass(s, cap, over, lead)
+        self._passing = overtaking
+        following = False
+        if lead and not overtaking and lead[1] > 0:
+            free = lead[1] - lead[0].r - body
+            limit = max(0.0, lead[3] + 0.6 * (free - FOLLOW_GAP))
+            following = limit < cap
+            cap = min(cap, limit)
+
+        targets = self._targets(sec, over, lead if overtaking else None, body)
+        best = None
+        for d_t in targets:
+            for blend in (max(2.0, 2.0 * v), 1.2):
+                w = np.clip(ds / blend, 0, 1)
+                lateral = d + (d_t - d) * (w * w * (3 - 2 * w))
+                pts = tr.to_xy(s_path, lateral)
+                free = self._free_length(pts, ds, max(cap, 0.3), obs, sec["clearance"], d, d_t, (x, y))
+                last = d_t if self._target is None else self._target
+                cost = (3.0 * (horizon - free) + abs(d_t - sec["d_offset"]) + 0.6 * abs(d_t - last)
+                        + (0.2 if blend == 1.2 else 0.0))
+                if best is None or cost < best[0] - 1e-9:
+                    best = (cost, d_t, pts, free)
+        _, d_t, pts, free = best
+        self._target = d_t
+        if free < horizon - 1e-6:
+            cap = min(cap, math.sqrt(2 * 0.5 * self.robot["decel"] * max(0.0, free - 0.3)))
+        if cap < 0.05:
+            return Plan(0.0, 0.0, "follow" if following else "blocked", pts.tolist(), d_t, s, d)
+
+        vx, wz = self._steer(x, y, yaw, cap, pts, sec["lookahead"])
+        if overtaking:
+            mode = "overtake"
+        elif following:
+            mode = "follow"
+        else:
+            mode = "avoid" if abs(d_t - sec["d_offset"]) > 0.1 else "track"
+        return Plan(vx, wz, mode, pts.tolist(), d_t, s, d)
+
+    def _speed_cap(self, s, s_path, ds, sec):
+        """이 구간의 상한. 앞의 느린 구간과 굽은 길은 미리 감속한다."""
+        tr = self.track
+        kappa = np.abs(tr.curvature(s_path)) + 1e-6
+        limit = np.minimum(np.sqrt(LATERAL_ACCEL / kappa), 0.7 * self.robot["wz_max"] / kappa)
+        limit = np.minimum(limit, [tr.speed_sector(q)["v_max"] for q in s_path])
+        limit = np.sqrt(limit**2 + 2 * 0.5 * self.robot["decel"] * ds)
+        return min(float(limit.min()), sec["v_max"], self.robot["verified_vmax"])
+
+    def _may_pass(self, s, cap, over, lead):
+        o, gap, _, speed = lead
+        if not over["allow"]:
+            return False
+        advantage = cap - speed
+        # 시작한 추월은 조건이 조금 나빠져도 이어 간다.
+        if advantage < over["min_advantage"] * (0.5 if self._passing else 1.0):
+            return False
+        if gap > 5.0:
+            return False
+        need = cap * (gap + PASS_MARGIN) / advantage
+        reach = np.arange(0.0, min(need, self.track.length), 1.0)
+        return self._passing or all(self.track.overtake_sector(s + q)["allow"] for q in reach)
+
+    def _targets(self, sec, over, lead, body):
+        tr = self.track
+        lo, hi = -(tr.width_right - body), tr.width_left - body
+        if lo > hi:
+            return [0.0]
+        base = float(np.clip(sec["d_offset"], lo, hi))
+        targets = np.unique(np.append(np.arange(lo, hi + 1e-9, 0.15), [base, hi]))
+        if lead is not None and over["side"] != "auto":
+            side = 1 if over["side"] == "left" else -1
+            allowed = targets[side * (targets - lead[2]) > 0]
+            if len(allowed):
+                targets = allowed
+        return targets
+
+    def _free_length(self, pts, ds, v, obs, clearance, d, d_t, here):
+        """장애물에 닿기 전까지 갈 수 있는 거리."""
+        free = ds[-1]
+        t = ds / v
+        body = self.robot["body_radius"]
+        for o, gap, od in obs:
+            hard = o.r + body + HARD_MARGIN
+            now = math.hypot(o.x - here[0], o.y - here[1])
+            # 이미 여유 안쪽이면 더 가까워지지만 않으면 된다. 아니면 콘 옆에서 멈춰 버린다.
+            need = max(hard, min(hard - HARD_MARGIN + clearance, now - 0.02))
+            if gap < -0.3:
+                # 뒤쪽 물체 때문에 멈추지는 않는다. 그 앞으로 끼어드는 것만 막는다.
+                if o.speed > MOVING and gap > -PASS_MARGIN and abs(d - od) >= hard > abs(d_t - od):
+                    return 0.0
+                continue
+            ox, oy = (o.x + o.vx * t, o.y + o.vy * t) if o.speed > MOVING else (o.x, o.y)
+            hit = np.hypot(pts[:, 0] - ox, pts[:, 1] - oy) < need
+            if hit.any():
+                free = min(free, max(0.0, ds[int(hit.argmax())]))
+        return free
+
+    def _steer(self, x, y, yaw, v, pts, lookahead):
+        dist = np.hypot(pts[:, 0] - x, pts[:, 1] - y)
+        ahead = np.nonzero(dist >= lookahead)[0]
+        i = int(ahead[0]) if len(ahead) else len(pts) - 1
+        alpha = math.atan2(pts[i, 1] - y, pts[i, 0] - x) - yaw
+        alpha = (alpha + math.pi) % (2 * math.pi) - math.pi
+        limit = self.robot["wz_max"]
+        if abs(alpha) > 1.0:  # 경로를 등졌으면 거의 제자리에서 돈다.
+            return min(v, 0.1), math.copysign(limit * 0.8, alpha)
+        curvature = 2 * math.sin(alpha) / max(float(dist[i]), 0.3)
+        if abs(curvature) * v > limit:
+            v = limit / abs(curvature)
+        return v, curvature * v
