@@ -167,6 +167,6 @@ def test_tight_cone_is_passed_slowly_not_blocked(track, robot):
     for _ in range(60):
         x, y = track.to_xy(s, d)
         q = p.plan(x + rng.gauss(0, .03), y + rng.gauss(0, .03), float(track.heading(s)), 0.0, [cone])
-        assert q.vx > 0.1, q.mode
+        assert q.vx > 0.05, q.mode  # 선 자리에서 MPC의 첫 명령은 가속 한계 0.5 x 0.15초까지다
         gap = min(math.hypot(a - cone.x, b - cone.y) for a, b in q.path) - cone.r - robot["body_radius"]
         assert gap > 0.2

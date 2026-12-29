@@ -1,12 +1,14 @@
 """기준 경로 추종, 장애물 회피, 따라가기, 추월.
 
 옆 치우침이 다른 후보 경로를 만들고, 각 후보가 어디까지 비어 있는지 잰다.
-속도는 항상 그 빈 거리 안에서 멈출 수 있는 값으로 제한한다.
+속도는 항상 그 빈 거리 안에서 멈출 수 있는 값으로 제한한다. 고른 길은 MPC가 따라간다.
 """
 import math
 from dataclasses import dataclass, field
 
 import numpy as np
+
+from .mpc import MPC
 
 MOVING = 0.15        # 이보다 빠르면 움직이는 로봇으로 본다 [m/s]
 HARD_MARGIN = 0.05   # 어떤 경우에도 침범하지 않는 여유 [m]
@@ -43,12 +45,14 @@ class Plan:
     s: float = 0.0
     d: float = 0.0
     vy: float = 0.0
+    guide: list = field(default_factory=list)  # 격자 계획기가 고른 길. path는 MPC가 예측한 궤적
 
 
 class Planner:
     def __init__(self, track, robot):
         self.track, self.robot = track, robot
         self._yaw_v, self._yaw_w = np.array(robot["yaw_capacity"], float).T
+        self.mpc = MPC(robot)
         self.reset()
 
     def reset(self):
@@ -56,13 +60,16 @@ class Planner:
         self._target = None
         self._passing = False
         self._slide = None  # 하고 있는 옆걸음의 목표 자리
+        self._w = 0.0
+        self.mpc.reset()
 
-    def plan(self, x, y, yaw, v, obstacles):
+    def plan(self, x, y, yaw, v, obstacles, w=0.0):
         tr, body = self.track, self.robot["body_radius"]
         s, d = tr.project((x, y), self._s)
         self._s = s
         sec, over = tr.speed_sector(s), tr.overtake_sector(s)
         v = max(0.0, v)
+        self._w += 0.2 * (w - self._w)  # 걸음마다 몸이 흔들리는 것을 걸러낸다
         horizon = float(np.clip(4.0 * v, 5.0, 10.0))
         horizon = min(horizon, tr.length * 0.45)
         ds = np.arange(0.0, horizon + STEP / 2, STEP)
@@ -83,6 +90,7 @@ class Planner:
             if step:
                 return step
             self._slide = None
+            self.mpc.reset()
 
         # 앞에서 같은 방향으로 가는 가장 가까운 로봇
         lead = None
@@ -124,20 +132,21 @@ class Planner:
                 break  # 원하는 여유로 갈 수 있다. 아니면 최소 여유로 한 번 더 찾는다.
         self._target = d_t
         if cap < 0.05:
+            self.mpc.reset()
             if not following and v < 0.1:
                 step = self._sidestep(s, d, yaw, targets, obs)
                 if step:
                     return step
             return Plan(0.0, 0.0, "follow" if following else "blocked", pts.tolist(), d_t, s, d)
 
-        vx, wz = self._steer(x, y, yaw, cap, pts, sec["lookahead"])
+        vx, wz, path = self._follow((x, y, yaw, v, self._w), pts, cap, free, horizon, obs, clearance, sec)
         if overtaking:
             mode = "overtake"
         elif following:
             mode = "follow"
         else:
             mode = "avoid" if abs(d_t - sec["d_offset"]) > 0.1 else "track"
-        return Plan(vx, wz, mode, pts.tolist(), d_t, s, d)
+        return Plan(vx, wz, mode, path.tolist(), d_t, s, d, guide=pts.tolist())
 
     def _sidestep(self, s, d, yaw, targets, obs):
         """콘 바로 앞에 섰을 때 옆걸음으로 빠질 자리. 없으면 None."""
@@ -170,7 +179,8 @@ class Planner:
         kappa = np.abs(tr.curvature(s_path)) + 1e-6
         limit = np.minimum(np.sqrt(LATERAL_ACCEL / kappa), self._turn_speed(kappa / 0.7))
         limit = np.minimum(limit, [tr.speed_sector(q)["v_max"] for q in s_path])
-        limit = np.sqrt(limit**2 + 2 * 0.5 * self.robot["decel"] * ds)
+        # 경계는 두 점 사이에 있을 수 있으므로 한 칸 앞당겨 줄인다.
+        limit = np.sqrt(limit**2 + 2 * 0.5 * self.robot["decel"] * np.maximum(0, ds - STEP))
         return min(float(limit.min()), sec["v_max"], self.robot["verified_vmax"])
 
     def _turn_speed(self, kappa):
@@ -226,6 +236,24 @@ class Planner:
             if hit.any():
                 free = min(free, max(0.0, ds[int(hit.argmax())]))
         return free
+
+    def _follow(self, state, pts, cap, free, horizon, obs, clearance, sec):
+        x, y, yaw, v, _ = state
+        way = math.atan2(*(pts[5] - pts[0])[::-1]) - yaw
+        if abs((way + math.pi) % (2 * math.pi) - math.pi) < 1.0:
+            near = []
+            for o, gap, _ in obs:
+                hard = o.r + self.robot["body_radius"]
+                if gap > -0.3 or o.speed > MOVING:
+                    near.append((o.x, o.y, *((o.vx, o.vy) if o.speed > MOVING else (0, 0)),
+                                 min(hard + max(HARD_MARGIN, clearance), math.hypot(o.x - x, o.y - y) - 0.02)))
+            stop = free - 0.3 if free < horizon - 1e-6 else math.inf
+            out = self.mpc.solve(state, pts, cap, stop, near)
+            if out:
+                return out[0], out[1], out[2][:, :2]
+        # 길을 등졌거나 MPC가 풀리지 않으면 앞의 한 점을 보고 천천히 돈다.
+        self.mpc.reset()
+        return (*self._steer(x, y, yaw, min(cap, SQUEEZE_SPEED), pts, sec["lookahead"]), pts)
 
     def _steer(self, x, y, yaw, v, pts, lookahead):
         dist = np.hypot(pts[:, 0] - x, pts[:, 1] - y)

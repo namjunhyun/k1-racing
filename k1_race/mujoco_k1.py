@@ -18,6 +18,12 @@ POLICIES = "ai_sapiens_sim2real/assets/k1/locomotion/velocity"
 # VLP-32C 925g + 어댑터, 안테나, 배선 추정치. 실물을 재면 바꾼다.
 PAYLOAD_KG = 1.5
 PAYLOAD_POS = (0.0, 0.0, 0.62)  # torso_link 기준, 머리 위
+# VLP-32C: 32줄의 위아래 각도, 10Hz일 때 0.2도 간격으로 한 바퀴
+BEAMS = np.radians([-25, -15.639, -11.31, -8.843, -7.254, -6.148, -5.333, -4.667, -4, -3.667, -3.333, -3, -2.667,
+                    -2.333, -2, -1.667, -1.333, -1, -.667, -.333, 0, .333, .667, 1, 1.333, 1.667, 2.333, 3.333, 4.667,
+                    7, 10.333, 15])
+_e, _a = np.meshgrid(BEAMS, np.radians(np.arange(0, 360, 0.2)))
+RAYS = np.stack([np.cos(_e) * np.cos(_a), np.cos(_e) * np.sin(_a), np.sin(_e)], -1).reshape(-1, 3)
 
 
 def bumps(spec, height, seed=0, size=(60.0, 40.0), cell=0.1):
@@ -205,6 +211,20 @@ class K1:
 
     def move_rival(self, k, x, y):
         self.data.mocap_pos[k] = [x, y, 0.7]
+
+    def scan(self, rng, noise=0.02, drop=0.03):
+        """라이다 한 바퀴. 센서 좌표의 점(N, 3)을 돌려준다.
+
+        ponytail: 한 바퀴를 한순간에 찍는다. 실물은 0.1초 동안 돌므로 움직임 보정이 필요하다.
+        로봇 자기 몸은 보지 않는다. 실물에서는 가까운 점을 지운다.
+        """
+        d, n = self.data, len(RAYS)
+        rot = d.body("payload").xmat.reshape(3, 3)
+        hit, dist = np.zeros(n, np.int32), np.zeros(n)
+        mujoco.mj_multiRay(self.model, d, d.body("payload").xpos, (RAYS @ rot.T).ravel(),
+                           np.array([1, 0, 0, 0, 0, 0], np.uint8), True, -1, hit, dist, None, n, 30.0)
+        ok = (hit >= 0) & (rng.random(n) > drop)
+        return RAYS[ok] * (dist[ok] + rng.normal(0, noise, ok.sum()))[:, None]
 
     def step(self, cmd):
         """정책 한 주기(0.02초)."""
