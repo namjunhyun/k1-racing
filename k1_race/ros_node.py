@@ -12,6 +12,7 @@ from ai_sapiens_interfaces.msg import ApiHeartbeat, ModeStatus
 from ai_sapiens_interfaces.srv import SetModeByName
 from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
+from rclpy.clock import Clock, ClockType
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import Imu
@@ -47,7 +48,8 @@ class RaceNode(Node):
         self.modes = self.create_client(SetModeByName, "/ai_sapiens/set_mode_by_name")
         self.sequence = 0
         self.last_state = None
-        self.create_timer(0.05, self.tick)
+        # 시스템 시계가 뒤로 바뀌어도 하트비트가 멈추지 않게 단조 시계를 쓴다.
+        self.create_timer(0.05, self.tick, clock=Clock(clock_type=ClockType.STEADY_TIME))
 
     def _read(self, name, now):
         at, msg = self.got.get(name, (-math.inf, None))
