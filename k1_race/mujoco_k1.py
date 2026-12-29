@@ -15,6 +15,8 @@ import yaml
 ASSETS = Path(__file__).resolve().parent.parent / "external" / "ai_sapiens"
 MODEL = "ai_sapiens_description/mujoco/k1_rev3/scene.xml"
 POLICIES = "ai_sapiens_sim2real/assets/k1/locomotion/velocity"
+GETUP = "ai_sapiens_sim2real/assets/k1/mimic/lie_and_get_up"
+GETUP_TILT = math.radians(35)  # 시작 자세와 이만큼 넘게 다르면 K1이 기립을 거부한다
 # VLP-32C 925g + 어댑터, 안테나, 배선 추정치. 실물을 재면 바꾼다.
 PAYLOAD_KG = 1.5
 PAYLOAD_POS = (0.0, 0.0, 0.62)  # torso_link 기준, 머리 위
@@ -128,18 +130,109 @@ class WalkPolicy:
         return self.last * self.scale + self.offset
 
 
+def _quat_mat(xyzw):
+    x, y, z, w = np.asarray(xyzw).T / np.linalg.norm(xyzw, axis=1)
+    return np.stack([1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y),
+                     2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x),
+                     2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)], -1).reshape(-1, 3, 3)
+
+
+def _six(rot):
+    return rot[..., :, :2].reshape(*rot.shape[:-2], 6)
+
+
+def _rotvec(rot):
+    w = np.array([rot[2, 1] - rot[1, 2], rot[0, 2] - rot[2, 0], rot[1, 0] - rot[0, 1]])
+    s = np.linalg.norm(w)
+    return w * (math.atan2(s, np.trace(rot) - 1) / s if s > 1e-9 else 0.5)
+
+
+class GetUpMotion:
+    """기립 동작 기준. 속도는 앞뒤 프레임의 차이로 구한다."""
+
+    def __init__(self, path, dt):
+        raw = np.loadtxt(path, delimiter=",")
+        n = len(raw)
+        a, b = np.maximum(np.arange(n) - 1, 0), np.minimum(np.arange(n) + 1, n - 1)
+        span = (b - a)[:, None] * dt
+        self.pos, self.rot, self.q = raw[:, :3], _quat_mat(raw[:, 3:7]), raw[:, 7:]
+        self.dq = (self.q[b] - self.q[a]) / span
+        self.vel = (self.pos[b] - self.pos[a]) / span
+        self.omega = np.array([_rotvec(self.rot[j] @ self.rot[i].T) for i, j in zip(a, b)]) / span
+
+
+class GetUpPolicy:
+    """공식 기립 정책. 입력 구성은 blinkmimic_observation.cpp를 그대로 따른다."""
+
+    def __init__(self):
+        root = ASSETS / GETUP
+        self.cfg = yaml.safe_load((root / "params/sim2real.yaml").read_text())
+        opts = onnxruntime.SessionOptions()
+        opts.intra_op_num_threads = opts.inter_op_num_threads = 1
+        self.net = onnxruntime.InferenceSession(str(root / "exported/policy.onnx"), opts, ["CPUExecutionProvider"])
+        self.input = self.net.get_inputs()[0].name
+        self.joints, self.dt = self.cfg["policy_joints"], self.cfg["step_dt"]
+        prop = [self.cfg["joint_properties"][j] for j in self.joints]
+        self.default = np.array([p["default_position"] for p in prop])
+        self.kp = np.array([p["stiffness"] for p in prop])
+        self.kd = np.array([p["damping"] for p in prop])
+        self.scale = np.array(self.cfg["actions"]["joint_pos"]["scale"])
+        self.motions = [GetUpMotion(root / "params" / f"get_up_{side}.csv", self.dt)
+                        for side in ("face_up", "face_down")]
+
+    def begin(self, rot):
+        """누운 방향에 맞는 동작을 고른다. 옆으로 누워 있으면 False."""
+        error = [math.acos(min(1.0, max(-1.0, float(m.rot[0][2] @ rot[2])))) for m in self.motions]
+        k = int(np.argmin(error))
+        if error[k] > GETUP_TILT:
+            return False
+        self.m, self.i, self.history, self.last = self.motions[k], 0, None, np.zeros(len(self.joints))
+        # 동작 기준의 방향을 로봇이 누운 방향에 맞춘다(세계 z축 둘레 회전만).
+        delta = rot @ self.m.rot[0].T
+        yaw = math.atan2(delta[1, 0] - delta[0, 1], delta[0, 0] + delta[1, 1])
+        c, s = math.cos(yaw), math.sin(yaw)
+        self.align = np.array([[c, s, 0], [-s, c, 0], [0, 0, 1]])
+        return True
+
+    @property
+    def done(self):
+        return self.i >= len(self.m.pos)
+
+    def __call__(self, gyro, rot, q, dq):
+        m, i = self.m, self.i
+        frame = np.concatenate([q - self.default, dq, gyro, -rot[2], self.last,
+                                _six((self.align @ rot).T @ m.rot[i])])
+        self.history = np.tile(frame, (10, 1)) if self.history is None else np.vstack([self.history[1:], frame])
+        c, s = m.rot[i][:2, 0] / math.hypot(*m.rot[i][:2, 0])
+        heading = np.array([[c, s, 0], [-s, c, 0], [0, 0, 1]])
+        goal = []
+        for k in np.minimum(i + 1 + np.arange(10), len(m.pos) - 1):
+            goal += [heading @ (m.pos[k] - m.pos[i]), _six(heading @ m.rot[k]), m.rot[k].T @ m.vel[k],
+                     m.rot[k].T @ m.omega[k], m.q[k], 0.1 * m.dq[k]]
+        obs = np.concatenate([self.history.ravel(), *goal]).astype(np.float32)[None]
+        self.last = self.net.run(None, {self.input: obs})[0][0].astype(float)
+        self.i += 1
+        return self.last * self.scale + self.default
+
+
+# k1_config.yaml의 ready_pose: 3초에 걸쳐 이 자세로 간다. 왼다리, 오른다리, 허리, 왼팔, 오른팔 순서
+READY_Q = np.array([-.18, 0, 0, .36, -.18, 0] * 2 + [0, .2, .25, 0, .95, .15, .2, -.25, 0, .95, -.15])
+READY_KP = np.array([100, 100, 100, 150, 40, 40] * 2 + [200] + [40] * 10, float)
+READY_KD = np.array([2, 2, 2, 4, 2, 2] * 2 + [5] + [10] * 10, float)
+
+
 class K1:
     """K1 한 대와 콘, 움직이는 상대가 있는 세계."""
 
     def __init__(self, cones=(), rivals=0, policy="walk_natural", payload=PAYLOAD_KG, friction=None, pose=(0, 0, 0),
-                 rough=0.0, seed=0):
+                 rough=0.0, seed=0, payload_pos=PAYLOAD_POS):
         spec = mujoco.MjSpec.from_file(str(ASSETS / MODEL))
         if rough:
             bumps(spec, rough, seed)
         if payload:
             r = 0.05
             i = 0.4 * payload * r * r
-            box = spec.body("torso_link").add_body(name="payload", pos=PAYLOAD_POS)
+            box = spec.body("torso_link").add_body(name="payload", pos=payload_pos)
             box.mass, box.inertia, box.explicitinertial = payload, [i, i, i], True
             box.add_geom(type=mujoco.mjtGeom.mjGEOM_CYLINDER, size=[0.05, 0.043, 0], contype=0, conaffinity=0,
                          density=0, rgba=[.1, .1, .1, 1], group=2)
@@ -177,6 +270,8 @@ class K1:
         self.data.qpos[2] -= foot - 0.002 - rough / 2  # 튀어나온 곳에 발이 박히지 않게
         mujoco.mj_forward(m, self.data)
         self.touched = False
+        self.mode, self.mode_t = "Velocity", 0.0
+        self.getup = None
 
     def _lowest(self, g):
         m, d = self.model, self.data
@@ -226,13 +321,41 @@ class K1:
         ok = (hit >= 0) & (rng.random(n) > drop)
         return RAYS[ok] * (dist[ok] + rng.normal(0, noise, ok.sum()))[:, None]
 
+    def set_mode(self, mode):
+        """K1의 모드 전환. 못 바꾸면 지금 모드에 남는다."""
+        if mode == "MimicGetUp":
+            self.getup = self.getup or GetUpPolicy()
+            assert self.getup.joints == self.policy.joints
+            if not self.getup.begin(self.rot):
+                return False
+        elif mode == "Velocity":
+            self.policy.reset()
+        self.mode, self.mode_t, self.from_q = mode, 0.0, self.data.qpos[self.qadr].copy()
+        return True
+
+    def _command(self, cmd):
+        """지금 모드의 목표 관절각, 강성, 감쇠."""
+        d, p = self.data, self.policy
+        q, dq = d.qpos[self.qadr], d.qvel[self.vadr]
+        if self.mode == "MimicGetUp" and self.getup.done:
+            self.set_mode("Velocity")  # 끝나면 K1이 스스로 보행으로 돌아간다
+        self.mode_t += p.dt
+        if self.mode == "Velocity":
+            return p(self.gyro, -self.rot[2], np.asarray(cmd, float), q, dq), p.kp, p.kd
+        if self.mode == "MimicGetUp":
+            g = self.getup
+            return g(self.gyro, self.rot, q, dq), g.kp, g.kd
+        if self.mode in ("ReadyPose", "ZeroPose"):
+            goal = READY_Q if self.mode == "ReadyPose" else 0 * READY_Q
+            return self.from_q + min(1.0, self.mode_t / 3.0) * (goal - self.from_q), READY_KP, READY_KD
+        return q.copy(), np.zeros(len(q)), np.full(len(q), 3.0)  # Damping
+
     def step(self, cmd):
         """정책 한 주기(0.02초)."""
         d, p = self.data, self.policy
-        q, dq = d.qpos[self.qadr], d.qvel[self.vadr]
-        target = p(self.gyro, -self.rot[2], np.asarray(cmd, float), q, dq)
+        target, kp, kd = self._command(cmd)
         for _ in range(self.substeps):
-            torque = p.kp * (target - d.qpos[self.qadr]) - p.kd * d.qvel[self.vadr]
+            torque = kp * (target - d.qpos[self.qadr]) - kd * d.qvel[self.vadr]
             d.ctrl[self.act] = np.clip(torque, -self.limit, self.limit)
             mujoco.mj_step(self.model, d)
         self.touched = any(a in self.things or b in self.things for a, b in d.contact.geom[: d.ncon])

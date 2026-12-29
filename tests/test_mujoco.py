@@ -36,3 +36,21 @@ def test_walks_over_small_bumps():
     for _ in range(400):
         k1.step((0.8, 0.0, 0.0))
     assert k1.tilt < 0.4 and k1.data.qpos[0] > 4
+
+
+@pytest.mark.parametrize("push", [450, -450])
+def test_official_getup_stands_up(push):
+    k1 = mujoco_k1.K1(payload=0)
+    for i in range(400):
+        k1.data.xfrc_applied[k1.pelvis, :3] = k1.rot @ [push, 0, 0] if i < 25 else 0
+        if k1.tilt > 1 and k1.mode == "Velocity":
+            k1.set_mode("Damping")
+        k1.step((0, 0, 0))
+    assert k1.tilt > 1
+    k1.set_mode("ReadyPose")
+    for _ in range(180):
+        k1.step((0, 0, 0))
+    assert k1.set_mode("MimicGetUp")
+    for _ in range(800):
+        k1.step((0, 0, 0))
+    assert k1.mode == "Velocity" and k1.tilt < 0.3
