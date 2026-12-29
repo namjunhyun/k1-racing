@@ -136,6 +136,23 @@ def race(seed, laps=10):
                 "min_room": round(sim.min_room, 2), "max_d": round(sim.max_d, 2), "end": core.supervisor.reason}
 
 
+def run_panel(sim_class, track_path, port):
+    """시뮬레이터를 실제 시간으로 돌리며 웹 패널로 조종한다. 이 PC에서만 열린다."""
+    from .panel import serve
+    path = Path(track_path)
+    if not path.exists():
+        demo_track().save(path)
+    core = RaceCore(path, load_robot(ROBOT), path.parent)
+    L = core.track.length
+    sim = sim_class(core, 0, [(L * .2, .3, .2), (L * .45, -.4, .2), (L * .7, .2, .2)], [[6.0, 1.6, 0.4]])
+    serve(core, "127.0.0.1", port, os.environ.get("K1_PANEL_PASSWORD", "demo"))
+    print(f"http://127.0.0.1:{port}  아이디는 아무거나, 비밀번호는 K1_PANEL_PASSWORD(기본 demo)", flush=True)
+    while True:
+        begin = time.monotonic()
+        sim.step()
+        time.sleep(max(0, DT - (time.monotonic() - begin)))
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--races", type=int, default=0)
@@ -152,19 +169,7 @@ def main():
         good = [r for r in rows if r["laps"] >= args.laps and r["contacts"] == 0 and r["max_d"] <= 2.0]
         print(f"무접촉, 트랙 안 {args.laps}랩 완주 {len(good)}/{len(rows)}")
     if args.panel:
-        from .panel import serve
-        path = Path(args.track)
-        if not path.exists():
-            demo_track().save(path)
-        core = RaceCore(path, load_robot(ROBOT), path.parent)
-        L = core.track.length
-        sim = Sim(core, 0, [(L * .2, .3, .2), (L * .45, -.4, .2), (L * .7, .2, .2)], [[6.0, 1.6, 0.4]])
-        serve(core, "127.0.0.1", args.port, os.environ.get("K1_PANEL_PASSWORD", "demo"))
-        print(f"http://127.0.0.1:{args.port}  아이디는 아무거나, 비밀번호는 K1_PANEL_PASSWORD(기본 demo)", flush=True)
-        while True:
-            begin = time.monotonic()
-            sim.step()
-            time.sleep(max(0, DT - (time.monotonic() - begin)))
+        run_panel(Sim, args.track, args.port)
 
 
 if __name__ == "__main__":

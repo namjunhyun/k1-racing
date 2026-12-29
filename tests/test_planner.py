@@ -1,3 +1,5 @@
+import math
+
 import pytest
 
 from helpers import drive, progress
@@ -135,3 +137,36 @@ def test_turn_speed_respects_measured_yaw_capacity(track, robot):
         v = float(p._turn_speed(kappa))
         assert v * kappa <= 1.02 * float(__import__("numpy").interp(v, p._yaw_v, p._yaw_w)) or v == 0.1
     assert p._turn_speed(0.8) < p._turn_speed(0.3) < p._turn_speed(0.1)
+
+
+def test_sidestep_is_finished_despite_position_noise(track, robot):
+    """MuJoCo에서 직진과 옆걸음을 번갈아 고르다 갇혔다."""
+    import random
+    rng = random.Random(0)
+    p = Planner(track, robot)
+    s, d, cone = 8.33, 1.16, Obstacle(*track.to_xy(9.13, 0.56), r=0.2)
+    seen = []
+    for _ in range(200):
+        x, y = track.to_xy(s, d)
+        q = p.plan(x + rng.gauss(0, .03), y + rng.gauss(0, .03), float(track.heading(s)), 0.0, [cone])
+        if q.mode == "sidestep":
+            break
+    for _ in range(60):
+        x, y = track.to_xy(s, d)
+        q = p.plan(x + rng.gauss(0, .03), y + rng.gauss(0, .03), float(track.heading(s)), 0.0, [cone])
+        seen.append((q.mode, round(q.d_target, 2)))
+    assert set(seen) == {seen[0]} and seen[0][0] == "sidestep", set(seen)
+
+
+def test_tight_cone_is_passed_slowly_not_blocked(track, robot):
+    """원하는 여유는 안 나와도 최소 여유로 지날 수 있으면 멈춰 서지 않는다. MuJoCo에서 갇힌 자리다."""
+    import random
+    rng = random.Random(0)
+    p = Planner(track, robot)
+    s, d, cone = 28.35, 1.6, Obstacle(*track.to_xy(28.79, 0.59), r=0.2)
+    for _ in range(60):
+        x, y = track.to_xy(s, d)
+        q = p.plan(x + rng.gauss(0, .03), y + rng.gauss(0, .03), float(track.heading(s)), 0.0, [cone])
+        assert q.vx > 0.1, q.mode
+        gap = min(math.hypot(a - cone.x, b - cone.y) for a, b in q.path) - cone.r - robot["body_radius"]
+        assert gap > 0.2

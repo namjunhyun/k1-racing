@@ -15,6 +15,8 @@ LATERAL_ACCEL = 1.0  # [m/s^2]
 FOLLOW_GAP = 1.2     # 몸통 사이 목표 간격 [m]
 PASS_MARGIN = 1.5    # 추월 후 앞서야 하는 거리 [m]
 SIDESTEP = 0.2       # 막혔을 때 옆걸음 속도 [m/s]
+MIN_CLEARANCE = 0.3  # 구간에서 정한 여유로 길이 없을 때 쓰는 최소 여유 [m]
+SQUEEZE_SPEED = 0.3  # 그때의 속도 상한 [m/s]
 COMMIT_GAP = 4.0     # 이보다 가까운 정지 장애물 앞에서는 피하는 쪽을 바꾸지 않는다 [m]
 
 
@@ -53,6 +55,7 @@ class Planner:
         self._s = None
         self._target = None
         self._passing = False
+        self._slide = None  # 하고 있는 옆걸음의 목표 자리
 
     def plan(self, x, y, yaw, v, obstacles):
         tr, body = self.track, self.robot["body_radius"]
@@ -74,6 +77,13 @@ class Planner:
                 continue
             obs.append((o, gap, od))
 
+        # K1은 걸음을 떼는 데 시간이 걸린다. 옆걸음을 시작했으면 자리까지 끝내고 다시 판단한다.
+        if self._slide is not None:
+            step = self._sidestep(s, d, yaw, [self._slide], obs) if v < 0.3 else None
+            if step:
+                return step
+            self._slide = None
+
         # 앞에서 같은 방향으로 가는 가장 가까운 로봇
         lead = None
         for o, gap, od in obs:
@@ -90,27 +100,32 @@ class Planner:
             cap = min(cap, limit)
 
         targets = self._targets(sec, over, lead if overtaking else None, body)
-        best = None
-        for d_t in targets:
-            for blend in (max(2.0, 2.0 * v), 1.2):
-                w = np.clip(ds / blend, 0, 1)
-                lateral = d + (d_t - d) * (w * w * (3 - 2 * w))
-                pts = tr.to_xy(s_path, lateral)
-                free = self._free_length(pts, ds, max(cap, 0.3), obs, sec["clearance"], d, d_t, (x, y))
-                last = d_t if self._target is None else self._target
-                cost = (3.0 * (horizon - free) + abs(d_t - sec["d_offset"]) + 0.6 * abs(d_t - last)
-                        + (0.2 if blend == 1.2 else 0.0)
-                        + sum(8.0 for o, gap, od in obs if o.speed <= MOVING and 0 < gap < COMMIT_GAP
-                              and (last - od) * (d_t - od) < 0))
-                if best is None or cost < best[0] - 1e-9:
-                    best = (cost, d_t, pts, free)
-        _, d_t, pts, free = best
+        wanted = cap
+        for clearance in (sec["clearance"], MIN_CLEARANCE):
+            best = None
+            for d_t in targets:
+                for blend in (max(2.0, 2.0 * v), 1.2):
+                    w = np.clip(ds / blend, 0, 1)
+                    lateral = d + (d_t - d) * (w * w * (3 - 2 * w))
+                    pts = tr.to_xy(s_path, lateral)
+                    free = self._free_length(pts, ds, max(wanted, 0.3), obs, clearance, d, d_t, (x, y))
+                    last = d_t if self._target is None else self._target
+                    cost = (3.0 * (horizon - free) + abs(d_t - sec["d_offset"]) + 0.6 * abs(d_t - last)
+                            + (0.2 if blend == 1.2 else 0.0)
+                            + sum(8.0 for o, gap, od in obs if o.speed <= MOVING and 0 < gap < COMMIT_GAP
+                                  and (last - od) * (d_t - od) < 0))
+                    if best is None or cost < best[0] - 1e-9:
+                        best = (cost, d_t, pts, free)
+            _, d_t, pts, free = best
+            cap = wanted if clearance == sec["clearance"] else min(wanted, SQUEEZE_SPEED)
+            if free < horizon - 1e-6:
+                cap = min(cap, math.sqrt(2 * 0.5 * self.robot["decel"] * max(0.0, free - 0.3)))
+            if cap >= min(wanted, SQUEEZE_SPEED):
+                break  # 원하는 여유로 갈 수 있다. 아니면 최소 여유로 한 번 더 찾는다.
         self._target = d_t
-        if free < horizon - 1e-6:
-            cap = min(cap, math.sqrt(2 * 0.5 * self.robot["decel"] * max(0.0, free - 0.3)))
         if cap < 0.05:
             if not following and v < 0.1:
-                step = self._sidestep(s, d, yaw, targets, obs, sec["clearance"])
+                step = self._sidestep(s, d, yaw, targets, obs)
                 if step:
                     return step
             return Plan(0.0, 0.0, "follow" if following else "blocked", pts.tolist(), d_t, s, d)
@@ -124,9 +139,10 @@ class Planner:
             mode = "avoid" if abs(d_t - sec["d_offset"]) > 0.1 else "track"
         return Plan(vx, wz, mode, pts.tolist(), d_t, s, d)
 
-    def _sidestep(self, s, d, yaw, targets, obs, clearance):
+    def _sidestep(self, s, d, yaw, targets, obs):
         """콘 바로 앞에 섰을 때 옆걸음으로 빠질 자리. 없으면 None."""
         tr = self.track
+        clearance = MIN_CLEARANCE + 0.1  # 옮긴 뒤 측정 잡음으로 다시 막히지 않게 조금 더 비킨다
         ds = np.arange(0.0, 2.0 + STEP / 2, STEP)
         here = tr.to_xy(s, d)
         for d_t in sorted(targets, key=lambda q: abs(q - d)):
@@ -143,7 +159,7 @@ class Planner:
                 error = (heading - yaw + math.pi) % (2 * math.pi) - math.pi
                 side = math.copysign(SIDESTEP, d_t - d)
                 limit = 0.5 * self._yaw_w[0]
-                self._target = d_t
+                self._target = self._slide = d_t
                 return Plan(max(0.0, -side * math.sin(error)), float(np.clip(error, -limit, limit)), "sidestep",
                             slide.tolist(), d_t, s, d, side * math.cos(error))
         return None

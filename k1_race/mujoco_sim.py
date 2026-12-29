@@ -2,6 +2,7 @@
 
   .venv/bin/python -m k1_race.mujoco_sim --races 12 --laps 2
   .venv/bin/python -m k1_race.mujoco_sim --video runs/race.mp4
+  .venv/bin/python -m k1_race.mujoco_sim --panel
 
 넘어지면 그 경주는 실패로 끝낸다. 기립 동작은 아직 넣지 않았다.
 """
@@ -15,7 +16,7 @@ from pathlib import Path
 
 from .core import RaceCore, load_robot
 from .mujoco_k1 import K1, PAYLOAD_KG
-from .sim import ROBOT, Sim, demo_track
+from .sim import ROBOT, Sim, demo_track, run_panel
 
 
 class MujocoSim(Sim):
@@ -141,6 +142,9 @@ def main():
     ap.add_argument("--payload", type=float, default=PAYLOAD_KG)
     ap.add_argument("--friction", type=float)
     ap.add_argument("--video")
+    ap.add_argument("--panel", action="store_true")
+    ap.add_argument("--port", type=int, default=8080)
+    ap.add_argument("--track", default="runs/demo/track.json")
     args = ap.parse_args()
     if args.races:
         jobs = [(args.first_seed + k, args.laps, args.vmax, args.payload, args.friction) for k in range(args.races)]
@@ -152,6 +156,8 @@ def main():
         print(f"MuJoCo 무접촉, 무전도, 트랙 안 {args.laps}랩 완주 {len(good)}/{len(rows)}")
     if args.video:
         video(args.video, args.first_seed, args.vmax)
+    if args.panel:
+        run_panel(MujocoSim, args.track, args.port)
 
 
 if __name__ == "__main__":
