@@ -1,0 +1,9 @@
+{
+  "verified_vmax": 1.0,
+  "wz_max": 1.0,
+  "body_radius": 0.35,
+  "accel": 0.5,
+  "decel": 1.0,
+  "race_laps": 10,
+  "require_operator_link": true
+}
