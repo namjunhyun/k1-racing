@@ -63,7 +63,7 @@ class Sim:
 
     def step(self):
         self.now += DT
-        rng, robot = self.rng, self.core.robot
+        rng = self.rng
         s, d = self.world.project((self.x, self.y))
         for rival in self.rivals:
             # 상대도 앞에 사람이 넘어져 있으면 선다. 뒤에서 밟고 지나가지는 않는다.
@@ -85,20 +85,28 @@ class Sim:
             self.mode, self.mode_at = out.mode_request, self.now
         if self.mode == "MimicGetUp" and self.now - self.mode_at > 4:
             self.mode, self.tilt = "Velocity", 0.0
-        walking = self.mode == "Velocity" and self.tilt < 1
+        self.move(out, self.mode == "Velocity" and self.tilt < 1)
+        self.score()
+        return out
+
+    def move(self, out, walking):
+        rng = self.rng
         self.v += ((out.vx if walking else 0) - self.v) * 0.2
         self.vy += ((out.vy if walking else 0) - self.vy) * 0.2
-        self.w += ((out.wz if walking else 0) - self.w) * 0.2
+        # MuJoCo에서 잰 대로 회전은 명령의 절반만 따른다.
+        self.w += ((0.5 * out.wz if walking else 0) - self.w) * 0.2
         self.yaw += (self.w + rng.gauss(0, .05)) * DT
         self.x += (self.v * math.cos(self.yaw) - self.vy * math.sin(self.yaw)) * DT
         self.y += (self.v * math.sin(self.yaw) + self.vy * math.cos(self.yaw)) * DT
+
+    def score(self):
+        truth, robot = self.obstacles(), self.core.robot
         room = min((math.hypot(o.x - self.x, o.y - self.y) - o.r - robot["body_radius"] for o in truth), default=9)
         if room < 0 and not self._touching:
             self.contacts += 1
         self._touching = room < 0
         self.min_room = min(self.min_room, room)
         self.max_d = max(self.max_d, abs(self.world.project((self.x, self.y))[1]))
-        return out
 
 
 def race(seed, laps=10):

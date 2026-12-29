@@ -11,7 +11,8 @@ def oval(a=14.0, b=7.0, n=300):
 
 @pytest.fixture
 def robot():
-    return {"verified_vmax": 1.5, "wz_max": 1.0, "body_radius": 0.35, "accel": 0.5, "decel": 1.0,
+    return {"verified_vmax": 1.5, "wz_command_max": 1.8, "wz_ff": 1.6, "wz_ki": 1.5,
+            "yaw_capacity": [[0.0, 1.0], [0.5, 0.9], [1.0, 0.55], [1.5, 0.2]], "body_radius": 0.35, "accel": 0.5, "decel": 1.0,
             "race_laps": 10, "require_operator_link": True}
 
 

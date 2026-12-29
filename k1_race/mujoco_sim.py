@@ -1,0 +1,158 @@
+"""MuJoCo K1으로 레이스 코어를 폐루프로 시험한다.
+
+  .venv/bin/python -m k1_race.mujoco_sim --races 12 --laps 2
+  .venv/bin/python -m k1_race.mujoco_sim --video runs/race.mp4
+
+넘어지면 그 경주는 실패로 끝낸다. 기립 동작은 아직 넣지 않았다.
+"""
+import argparse
+import math
+import os
+import random
+import tempfile
+from concurrent.futures import ProcessPoolExecutor
+from pathlib import Path
+
+from .core import RaceCore, load_robot
+from .mujoco_k1 import K1, PAYLOAD_KG
+from .sim import ROBOT, Sim, demo_track
+
+
+class MujocoSim(Sim):
+    def __init__(self, core, seed=0, cones=(), rivals=(), **kw):
+        super().__init__(core, seed, cones, rivals)
+        self.k1 = K1(self.cones, len(self.rivals), pose=(self.x, self.y, self.yaw), **kw)
+        self.body_t = 0.0
+        self.on_policy_step = None
+
+    def move(self, out, walking):
+        k1 = self.k1
+        for i, rival in enumerate(self.rivals):
+            k1.move_rival(i, *self.world.to_xy(rival[0], rival[1]))
+        cmd = (out.vx, out.vy, out.wz) if walking else (0, 0, 0)
+        hit = False
+        while self.body_t < self.now - 1e-9:
+            k1.step(cmd)
+            hit |= k1.touched
+            self.body_t += k1.policy.dt
+            if self.on_policy_step:
+                self.on_policy_step()
+        self.x, self.y = k1.data.qpos[:2]
+        self.yaw, self.tilt = k1.yaw, k1.tilt
+        self.v, self.vy = k1.velocity
+        self.w = float(k1.gyro[2])
+        self.hit = hit
+
+    def score(self):
+        """접촉은 어림한 원이 아니라 실제 충돌로 센다."""
+        if self.hit and not self._touching:
+            self.contacts += 1
+        self._touching = self.hit
+        self.max_d = max(self.max_d, abs(self.world.project((self.x, self.y))[1]))
+
+
+def setup(seed, laps, tmp, vmax=None, **kw):
+    rng = random.Random(seed)
+    robot = dict(load_robot(ROBOT), race_laps=laps)
+    if vmax:
+        robot["verified_vmax"] = vmax
+    path = Path(tmp) / "track.json"
+    track = demo_track(robot["verified_vmax"])
+    track.save(path)
+    core = RaceCore(path, robot, tmp)
+    gap = track.length / 4
+    cones = [(8 + k * gap + rng.uniform(0, gap / 2), rng.uniform(-0.8, 0.8), 0.2) for k in range(4)]
+    return MujocoSim(core, seed, cones, [[6.0, rng.choice([-1.6, 1.6]), rng.uniform(0.4, 0.6)]], **kw)
+
+
+def race(job):
+    seed, laps, vmax, payload, friction = job
+    with tempfile.TemporaryDirectory() as tmp:
+        sim = setup(seed, laps, tmp, vmax, payload=payload, friction=friction)
+        core = sim.core
+        sim.step()
+        core.start()
+        fell = False
+        while sim.now < 180 * laps:
+            out = sim.step()
+            fell = sim.tilt > 1.0
+            if fell or out.state == "SAFE_STOP":
+                break
+        core.close()
+        return {"seed": seed, "laps": core.laps.laps, "time": round(sim.now, 1), "contacts": sim.contacts,
+                "max_d": round(sim.max_d, 2), "end": "전도" if fell else core.supervisor.reason,
+                "lap_times": [round(t, 1) for t in core.laps.times]}
+
+
+def video(path, seed, vmax):
+    """한 바퀴를 따라가며 찍는다."""
+    import subprocess
+
+    import mujoco
+    with tempfile.TemporaryDirectory() as tmp:
+        sim = setup(seed, 1, tmp, vmax)
+        w, h = 960, 540
+        sim.k1.model.vis.global_.offwidth, sim.k1.model.vis.global_.offheight = w, h
+        renderer = mujoco.Renderer(sim.k1.model, h, w)
+        cam = mujoco.MjvCamera()
+        cam.distance, cam.elevation = 5.5, -22
+        cam.azimuth = math.degrees(sim.yaw)
+        options = mujoco.MjvOption()
+        options.geomgroup[3] = 0  # 충돌용 형상은 숨긴다
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        ff = subprocess.Popen(
+            ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", f"{w}x{h}", "-r", "25",
+             "-i", "-", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "24", str(path)], stdin=subprocess.PIPE)
+        count = [0]
+
+        def draw():
+            count[0] += 1
+            if count[0] % 2:
+                return
+            cam.lookat[:] = [sim.k1.data.qpos[0], sim.k1.data.qpos[1], 0.7]
+            turn = (math.degrees(sim.k1.yaw) - cam.azimuth + 180) % 360 - 180
+            cam.azimuth += 0.03 * turn
+            renderer.update_scene(sim.k1.data, cam, options)
+            scene = renderer.scene
+            plan = sim.core.plan.path if sim.core.plan else []
+            for x, y in plan[::2]:  # 고른 경로를 바닥에 점으로 보여 준다
+                if scene.ngeom < scene.maxgeom:
+                    mujoco.mjv_initGeom(scene.geoms[scene.ngeom], mujoco.mjtGeom.mjGEOM_SPHERE, [.05, 0, 0],
+                                        [x, y, .03], [1, 0, 0, 0, 1, 0, 0, 0, 1], [.3, 1, .4, 1])
+                    scene.ngeom += 1
+            ff.stdin.write(renderer.render().tobytes())
+        sim.on_policy_step = draw
+        sim.step()
+        sim.core.start()
+        while sim.now < 150 and sim.step().state != "SAFE_STOP" and sim.tilt < 1:
+            pass
+        ff.stdin.close()
+        ff.wait()
+        sim.core.close()
+        print(path, "끝:", sim.core.supervisor.reason, "접촉", sim.contacts, "시간", round(sim.now, 1))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--races", type=int, default=0)
+    ap.add_argument("--first-seed", type=int, default=0)
+    ap.add_argument("--laps", type=int, default=2)
+    ap.add_argument("--vmax", type=float)
+    ap.add_argument("--payload", type=float, default=PAYLOAD_KG)
+    ap.add_argument("--friction", type=float)
+    ap.add_argument("--video")
+    args = ap.parse_args()
+    if args.races:
+        jobs = [(args.first_seed + k, args.laps, args.vmax, args.payload, args.friction) for k in range(args.races)]
+        with ProcessPoolExecutor(max(1, (os.cpu_count() or 4) - 3)) as pool:
+            rows = list(pool.map(race, jobs))
+        for row in rows:
+            print(row)
+        good = [r for r in rows if r["laps"] >= args.laps and r["contacts"] == 0 and r["max_d"] <= 2.0]
+        print(f"MuJoCo 무접촉, 무전도, 트랙 안 {args.laps}랩 완주 {len(good)}/{len(rows)}")
+    if args.video:
+        video(args.video, args.first_seed, args.vmax)
+
+
+if __name__ == "__main__":
+    main()

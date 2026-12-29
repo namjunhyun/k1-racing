@@ -79,7 +79,7 @@ def test_limits_speed_and_acceleration(rig, robot):
     rig.run(0.05, fast)
     assert rig.run(1.0, fast).vx == pytest.approx(0.5, abs=0.06)
     out = rig.run(10, fast)
-    assert (out.vx, out.wz) == (robot["verified_vmax"], -1.0)
+    assert (out.vx, out.wz) == (robot["verified_vmax"], -1.8)
 
 
 def test_short_tilt_is_not_a_fall(racing):

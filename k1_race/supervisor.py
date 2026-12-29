@@ -208,7 +208,7 @@ class Supervisor:
             return 0.0, 0.0, 0.0
         target = min(max(i.vx, 0.0), self.robot["verified_vmax"])
         self.vx = min(max(target, self.vx - self.robot["decel"] * dt), self.vx + self.robot["accel"] * dt)
-        limit = self.robot["wz_max"]
+        limit = self.robot["wz_command_max"]
         return self.vx, min(max(i.vy, -SIDE_LIMIT), SIDE_LIMIT), min(max(i.wz, -limit), limit)
 
     def _throttle(self, request, mode, now):

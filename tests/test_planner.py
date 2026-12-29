@@ -127,3 +127,11 @@ def test_keeps_its_side_close_to_a_cone(track, robot):
                                                           v * math.sin(h), 0.35)]
         sides.append(planner.plan(x, y, float(track.heading(s)), 0.6, obs).d_target > 0.2)
     assert len(set(sides)) == 1
+
+
+def test_turn_speed_respects_measured_yaw_capacity(track, robot):
+    p = Planner(track, robot)
+    for kappa in (0.1, 0.3, 0.8, 2.0):
+        v = float(p._turn_speed(kappa))
+        assert v * kappa <= 1.02 * float(__import__("numpy").interp(v, p._yaw_v, p._yaw_w)) or v == 0.1
+    assert p._turn_speed(0.8) < p._turn_speed(0.3) < p._turn_speed(0.1)

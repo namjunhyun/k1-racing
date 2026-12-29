@@ -34,10 +34,16 @@ class Sensors:
 
 def load_robot(path):
     robot = json.loads(Path(path).read_text(encoding="utf-8"))
-    for key in ("verified_vmax", "wz_max", "body_radius", "accel", "decel"):
+    for key in ("verified_vmax", "wz_command_max", "wz_ff", "body_radius", "accel", "decel"):
         value = robot[key]
         if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value < 10:
             raise ValueError(f"{path}: {key} 값이 잘못됐습니다: {value}")
+    table = robot["yaw_capacity"]
+    if len(table) < 2 or any(not 0 <= q < 10 for row in table for q in row) or \
+            any(a[0] >= b[0] or a[1] < b[1] or b[1] <= 0 for a, b in zip(table, table[1:])):
+        raise ValueError(f"{path}: yaw_capacity는 속도가 커지고 회전이 줄어드는 [속도, 회전] 목록이어야 합니다")
+    if not 0 <= robot["wz_ki"] < 10:
+        raise ValueError(f"{path}: wz_ki 값이 잘못됐습니다")
     if not isinstance(robot["require_operator_link"], bool) or not isinstance(robot["race_laps"], int):
         raise ValueError(f"{path}: require_operator_link 또는 race_laps 값이 잘못됐습니다")
     return robot
@@ -51,6 +57,7 @@ class RaceCore:
         self.race_mode = False
         self.track = None
         self.sensors, self.plan, self.out = Sensors(), None, None
+        self._yaw_fix, self._tick_at = 0.0, None
         self._recording = None
         self._log = self._log_file = None
         self._log_at = -math.inf
@@ -82,11 +89,22 @@ class RaceCore:
                 self.plan = self._plan(sensors)
                 if self.supervisor.state in (RACE, FALLEN, GETUP):
                     self.laps.update(self.plan.s, now)
-                link = replace(link, vx=self.plan.vx, vy=self.plan.vy, wz=self.plan.wz,
+                link = replace(link, vx=self.plan.vx, vy=self.plan.vy, wz=self._yaw_command(now, sensors.wz),
                                finished=self.laps.laps >= self.robot["race_laps"])
             self.out = self.supervisor.step(now, link)
             self._write_log(now)
             return self.out
+
+    def _yaw_command(self, now, measured):
+        """K1은 회전 명령을 절반쯤만 따라온다. 실제 회전을 보며 명령을 키운다."""
+        dt = 0.0 if self._tick_at is None else min(0.2, max(0.0, now - self._tick_at))
+        self._tick_at = now
+        want = self.plan.wz
+        if self.supervisor.state != RACE or not math.isfinite(measured):
+            self._yaw_fix = 0.0
+        else:
+            self._yaw_fix = min(1.0, max(-1.0, self._yaw_fix + self.robot["wz_ki"] * (want - measured) * dt))
+        return self.robot["wz_ff"] * want + self._yaw_fix
 
     def _plan(self, q):
         bad = any(not all(map(math.isfinite, (o.x, o.y, o.vx, o.vy, o.r))) or o.r < 0 for o in q.obstacles)

@@ -6,3 +6,5 @@ log/
 runs/
 backups/
 .claude/
+.venv/
+external/

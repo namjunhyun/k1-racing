@@ -1,0 +1,197 @@
+"""MuJoCo에서 공식 K1 모델을 공식 보행 정책으로 걷게 한다.
+
+정책 입력 구성과 보행 박자는 ai_sapiens_sim2real(observations.cpp, gait_clock.cpp)을 그대로 따른다.
+준비: scripts/fetch_k1.sh, pip install mujoco onnxruntime
+"""
+import math
+from collections import deque
+from pathlib import Path
+
+import mujoco
+import numpy as np
+import onnxruntime
+import yaml
+
+ASSETS = Path(__file__).resolve().parent.parent / "external" / "ai_sapiens"
+MODEL = "ai_sapiens_description/mujoco/k1_rev3/scene.xml"
+POLICIES = "ai_sapiens_sim2real/assets/k1/locomotion/velocity"
+# VLP-32C 925g + 어댑터, 안테나, 배선 추정치. 실물을 재면 바꾼다.
+PAYLOAD_KG = 1.5
+PAYLOAD_POS = (0.0, 0.0, 0.62)  # torso_link 기준, 머리 위
+
+
+def _smoothstep(v):
+    v = min(max(v, 0.0), 1.0)
+    return v * v * (3 - 2 * v)
+
+
+class GaitClock:
+    def __init__(self, params, dt):
+        # 이 저장소의 walk_natural 형식(속도 구간 하나, activation_region 있음)만 옮겼다.
+        if len(params["periods"]) != 1 or "activation_region" not in params or params.get("low_speed_priority"):
+            raise ValueError("지원하지 않는 gait_phase 형식입니다")
+        self.p, self.a, self.dt = params, params["activation_region"], dt
+        self.phase, self.activation, self.first = params["reset_phase"], 0.0, True
+
+    def observe(self, cmd):
+        p, a = self.p, self.a
+        planar, yaw = math.hypot(cmd[0], cmd[1]), abs(cmd[2])
+        stand = p["stand_command_norm_plus_yaw_threshold"]
+        if self.first:
+            self.first = False
+        else:
+            target = (_smoothstep((planar + yaw - stand) / a["moving_fade_width"])
+                      * _smoothstep((a["planar_max"] - planar) / a["planar_fade_width"])
+                      * _smoothstep((a["yaw_max"] - yaw) / a["yaw_fade_width"])
+                      * _smoothstep((a["lateral_max"] - abs(cmd[1])) / a["lateral_fade_width"]))
+            rise = 1 - math.exp(-self.dt / a["activation_rise_tau"])
+            self.activation = min(self.activation + rise * (target - self.activation), target)
+            self.phase = (self.phase + self.dt / p["periods"][0]) % 1.0
+        if not planar + yaw > stand:
+            return [0.0] * 6
+        out = []
+        for offset in p["offsets"]:
+            angle = 2 * math.pi * ((self.phase + offset) % 1.0)
+            out += [math.sin(angle), math.cos(angle)]
+        return [self.activation * v for v in out + p["swing_ratios"] * 2]
+
+
+class WalkPolicy:
+    def __init__(self, name="walk_natural"):
+        root = ASSETS / POLICIES / name
+        self.cfg = yaml.safe_load((root / "params/sim2real.yaml").read_text())
+        opts = onnxruntime.SessionOptions()
+        opts.intra_op_num_threads = opts.inter_op_num_threads = 1
+        self.net = onnxruntime.InferenceSession(str(root / "exported/policy.onnx"), opts, ["CPUExecutionProvider"])
+        self.input = self.net.get_inputs()[0]
+        self.joints, self.dt = self.cfg["policy_joints"], self.cfg["step_dt"]
+        prop = [self.cfg["joint_properties"][j] for j in self.joints]
+        self.default = np.array([p["default_position"] for p in prop])
+        self.kp = np.array([p["stiffness"] for p in prop])
+        self.kd = np.array([p["damping"] for p in prop])
+        act = self.cfg["actions"]["joint_pos"]
+        self.scale, self.offset = np.array(act["scale"]), np.array(act["offset"])
+        ranges = self.cfg["commands"]["base_velocity"]["ranges"]
+        self.low, self.high = np.array([ranges[k] for k in ("lin_vel_x", "lin_vel_y", "ang_vel_z")]).T
+        self.reset()
+
+    def reset(self):
+        self.last = np.zeros(len(self.joints))
+        self.history = {}
+        gait = self.cfg["observations"].get("gait_phase")
+        self.clock = GaitClock(gait["params"], self.dt) if gait else None
+
+    def __call__(self, gyro, gravity, cmd, q, dq):
+        """정책 관절 순서의 목표 각도를 돌려준다."""
+        cmd = np.clip(cmd, self.low, self.high)
+        raw = {"base_ang_vel": gyro, "projected_gravity": gravity, "velocity_commands": cmd,
+               "joint_pos": q - self.default, "joint_vel": dq, "actions": self.last}
+        raw["joint_pos_rel"], raw["joint_vel_rel"], raw["last_action"] = q - self.default, dq, self.last
+        if self.clock:
+            raw["gait_phase"] = self.clock.observe(cmd)
+        parts = []
+        for name, term in self.cfg["observations"].items():
+            value = np.asarray(raw[name], float)
+            if term["clip"]:
+                value = np.clip(value, *term["clip"])
+            value = value * np.array(term["scale"])
+            n = term["history_length"]
+            past = self.history.setdefault(name, deque([value] * n, maxlen=n))
+            past.append(value)
+            parts += past
+        obs = np.concatenate(parts).astype(np.float32)[None]
+        self.last = self.net.run(None, {self.input.name: obs})[0][0].astype(float)
+        return self.last * self.scale + self.offset
+
+
+class K1:
+    """K1 한 대와 콘, 움직이는 상대가 있는 세계."""
+
+    def __init__(self, cones=(), rivals=0, policy="walk_natural", payload=PAYLOAD_KG, friction=None, pose=(0, 0, 0)):
+        spec = mujoco.MjSpec.from_file(str(ASSETS / MODEL))
+        if payload:
+            r = 0.05
+            i = 0.4 * payload * r * r
+            box = spec.body("torso_link").add_body(name="payload", pos=PAYLOAD_POS)
+            box.mass, box.inertia, box.explicitinertial = payload, [i, i, i], True
+            box.add_geom(type=mujoco.mjtGeom.mjGEOM_CYLINDER, size=[0.05, 0.043, 0], contype=0, conaffinity=0,
+                         density=0, rgba=[.1, .1, .1, 1], group=2)
+        for k, (x, y, r) in enumerate(cones):
+            body = spec.worldbody.add_body(name=f"cone{k}", pos=[x, y, 0])
+            body.add_geom(name=f"cone{k}", type=mujoco.mjtGeom.mjGEOM_CYLINDER, size=[r, 0.35, 0], pos=[0, 0, 0.35],
+                          rgba=[1, .4, 0, 1])
+        for k in range(rivals):
+            body = spec.worldbody.add_body(name=f"rival{k}", mocap=True, pos=[0, 0, 0.7])
+            body.add_geom(name=f"rival{k}", type=mujoco.mjtGeom.mjGEOM_CAPSULE, size=[0.3, 0.4, 0],
+                          rgba=[.2, .4, 1, 1])
+        self.model = spec.compile()
+        self.model.opt.timestep = 0.002
+        if friction is not None:
+            self.model.geom("floor").friction[0] = friction
+            self.model.geom("floor").priority[0] = 1  # 발 재질과 섞지 않고 이 값을 쓴다
+        self.data = mujoco.MjData(self.model)
+        self.policy = WalkPolicy(policy)
+        m = self.model
+        self.qadr = np.array([m.joint(j).qposadr[0] for j in self.policy.joints])
+        self.vadr = np.array([m.joint(j).dofadr[0] for j in self.policy.joints])
+        self.act = np.array([m.actuator(f"{j}_motor").id for j in self.policy.joints])
+        self.limit = m.actuator_ctrlrange[self.act, 1]
+        self.pelvis = m.body("pelvis").id
+        things = [m.geom(f"cone{k}").id for k in range(len(cones))] + [m.geom(f"rival{k}").id for k in range(rivals)]
+        self.things = set(things)
+        self.substeps = round(self.policy.dt / m.opt.timestep)
+        x, y, yaw = pose
+        self.data.qpos[:7] = [x, y, 0.80, math.cos(yaw / 2), 0, 0, math.sin(yaw / 2)]
+        self.data.qpos[self.qadr] = self.policy.default
+        mujoco.mj_forward(m, self.data)
+        # 발바닥이 바닥에 닿는 높이에서 시작한다.
+        foot = min(self._lowest(g) for g in range(m.ngeom)
+                   if m.geom_contype[g] and "ankle_roll" in m.body(m.geom_bodyid[g]).name)
+        self.data.qpos[2] -= foot - 0.002
+        mujoco.mj_forward(m, self.data)
+        self.touched = False
+
+    def _lowest(self, g):
+        m, d = self.model, self.data
+        mesh = m.geom_dataid[g]
+        if mesh < 0:
+            return d.geom_xpos[g, 2] - m.geom_rbound[g]
+        v = m.mesh_vert[m.mesh_vertadr[mesh]:m.mesh_vertadr[mesh] + m.mesh_vertnum[mesh]]
+        return float((v @ d.geom_xmat[g].reshape(3, 3).T)[:, 2].min() + d.geom_xpos[g, 2])
+
+    @property
+    def rot(self):
+        return self.data.xmat[self.pelvis].reshape(3, 3)
+
+    @property
+    def yaw(self):
+        return math.atan2(self.rot[1, 0], self.rot[0, 0])
+
+    @property
+    def tilt(self):
+        return math.acos(min(1.0, max(-1.0, self.rot[2, 2])))
+
+    @property
+    def gyro(self):
+        return self.data.sensor("imu_gyro").data.copy()
+
+    @property
+    def velocity(self):
+        """골반 기준 전진, 옆 속도."""
+        c, s = math.cos(self.yaw), math.sin(self.yaw)
+        vx, vy = self.data.qvel[:2]
+        return c * vx + s * vy, -s * vx + c * vy
+
+    def move_rival(self, k, x, y):
+        self.data.mocap_pos[k] = [x, y, 0.7]
+
+    def step(self, cmd):
+        """정책 한 주기(0.02초)."""
+        d, p = self.data, self.policy
+        q, dq = d.qpos[self.qadr], d.qvel[self.vadr]
+        target = p(self.gyro, -self.rot[2], np.asarray(cmd, float), q, dq)
+        for _ in range(self.substeps):
+            torque = p.kp * (target - d.qpos[self.qadr]) - p.kd * d.qvel[self.vadr]
+            d.ctrl[self.act] = np.clip(torque, -self.limit, self.limit)
+            mujoco.mj_step(self.model, d)
+        self.touched = any(a in self.things or b in self.things for a, b in d.contact.geom[: d.ncon])

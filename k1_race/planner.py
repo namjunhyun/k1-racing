@@ -46,6 +46,7 @@ class Plan:
 class Planner:
     def __init__(self, track, robot):
         self.track, self.robot = track, robot
+        self._yaw_v, self._yaw_w = np.array(robot["yaw_capacity"], float).T
         self.reset()
 
     def reset(self):
@@ -141,7 +142,7 @@ class Planner:
                 heading = float(tr.heading(s))
                 error = (heading - yaw + math.pi) % (2 * math.pi) - math.pi
                 side = math.copysign(SIDESTEP, d_t - d)
-                limit = 0.5 * self.robot["wz_max"]
+                limit = 0.5 * self._yaw_w[0]
                 self._target = d_t
                 return Plan(max(0.0, -side * math.sin(error)), float(np.clip(error, -limit, limit)), "sidestep",
                             slide.tolist(), d_t, s, d, side * math.cos(error))
@@ -151,10 +152,15 @@ class Planner:
         """이 구간의 상한. 앞의 느린 구간과 굽은 길은 미리 감속한다."""
         tr = self.track
         kappa = np.abs(tr.curvature(s_path)) + 1e-6
-        limit = np.minimum(np.sqrt(LATERAL_ACCEL / kappa), 0.7 * self.robot["wz_max"] / kappa)
+        limit = np.minimum(np.sqrt(LATERAL_ACCEL / kappa), self._turn_speed(kappa / 0.7))
         limit = np.minimum(limit, [tr.speed_sector(q)["v_max"] for q in s_path])
         limit = np.sqrt(limit**2 + 2 * 0.5 * self.robot["decel"] * ds)
         return min(float(limit.min()), sec["v_max"], self.robot["verified_vmax"])
+
+    def _turn_speed(self, kappa):
+        """이 곡률을 돌 수 있는 가장 빠른 속도. K1은 빠를수록 덜 돈다."""
+        v = np.linspace(0.1, self._yaw_v[-1], 60)
+        return np.interp(-np.asarray(kappa), -np.interp(v, self._yaw_v, self._yaw_w) / v, v)
 
     def _may_pass(self, s, cap, over, lead):
         o, gap, _, speed = lead
@@ -211,10 +217,8 @@ class Planner:
         i = int(ahead[0]) if len(ahead) else len(pts) - 1
         alpha = math.atan2(pts[i, 1] - y, pts[i, 0] - x) - yaw
         alpha = (alpha + math.pi) % (2 * math.pi) - math.pi
-        limit = self.robot["wz_max"]
         if abs(alpha) > 1.0:  # 경로를 등졌으면 거의 제자리에서 돈다.
-            return min(v, 0.1), math.copysign(limit * 0.8, alpha)
+            return min(v, 0.1), math.copysign(0.8 * self._yaw_w[0], alpha)
         curvature = 2 * math.sin(alpha) / max(float(dist[i]), 0.3)
-        if abs(curvature) * v > limit:
-            v = limit / abs(curvature)
+        v = min(v, float(self._turn_speed(abs(curvature) + 1e-6)))
         return v, curvature * v
