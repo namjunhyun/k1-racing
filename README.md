@@ -2,6 +2,12 @@
 
 KRoC 2027 Humanoid Autonomous Robot Racing 참가용 저장소입니다. 플랫폼은 ROBOTIS AI Sapiens K1이고, 목표는 우승입니다.
 
+![MuJoCo에서 K1이 콘을 피하고 상대를 추월하는 장면](docs/media/k1_overtake.gif)
+
+MuJoCo 3D 시뮬레이션입니다(1.5배속). 실물 K1 영상이 아닙니다. 흰 선은 트랙 경계, 초록 점은 로봇이 고른 경로, 파란 기둥은 상대 로봇입니다.
+
+- 한 바퀴 영상: [배치 A](docs/media/k1_lap_a.mp4), [배치 B](docs/media/k1_lap_b.mp4)
+- 10랩 경주 40번(콘 4개, 상대 1대, 최고 1.0m/s)을 접촉과 전도 없이 모두 완주했습니다. 콘과 로봇의 위치는 정답에 잡음을 더해 넣어 줍니다.
 - [설계 문서와 로드맵](docs/superpowers/specs/2026-12-29-k1-racing-design.md)
 - [레이스 코어 구현 계획과 진행 상황](docs/superpowers/plans/2026-12-29-race-core.md)
 
@@ -12,6 +18,8 @@ python3 -m k1_race.sim --panel
 ```
 
 http://127.0.0.1:8080 을 엽니다. 아이디는 아무거나, 비밀번호는 `demo`입니다. 트랙 따기, 구간 나누기, 파라미터 조정, 시작과 안전정지를 가상 로봇으로 해 볼 수 있습니다. NumPy만 있으면 됩니다.
+
+![웹 패널](docs/media/panel.png)
 
 ## MuJoCo로 K1 달리기
 
