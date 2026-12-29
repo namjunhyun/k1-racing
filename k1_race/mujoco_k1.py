@@ -20,6 +20,24 @@ PAYLOAD_KG = 1.5
 PAYLOAD_POS = (0.0, 0.0, 0.62)  # torso_link 기준, 머리 위
 
 
+def bumps(spec, height, seed=0, size=(60.0, 40.0), cell=0.1):
+    """평평한 바닥을 낮은 곳과 높은 곳의 차이가 약 height[m]인 울퉁불퉁한 땅으로 바꾼다.
+
+    ponytail: 단단한 땅이다. 눈처럼 발이 빠지고 다져지는 바닥은 흉내 내지 못한다.
+    """
+    ny, nx = int(size[1] / cell), int(size[0] / cell)
+    z = np.random.default_rng(seed).standard_normal((ny, nx))
+    kernel = np.exp(-0.5 * (np.arange(-6, 7) / 2.0) ** 2)  # 약 0.5~1m 간격의 굴곡
+    for axis in (0, 1):
+        z = np.apply_along_axis(np.convolve, axis, z, kernel, "same")
+    low, high = np.percentile(z, [1, 99])
+    z = np.clip((z - low) / (high - low), 0, 1)
+    spec.add_hfield(name="bumps", nrow=ny, ncol=nx, size=[size[0] / 2, size[1] / 2, height, 0.1],
+                    userdata=z.ravel().tolist())
+    floor = spec.geom("floor")
+    floor.type, floor.hfieldname, floor.pos = mujoco.mjtGeom.mjGEOM_HFIELD, "bumps", [0, 0, -height / 2]
+
+
 def _smoothstep(v):
     v = min(max(v, 0.0), 1.0)
     return v * v * (3 - 2 * v)
@@ -107,8 +125,11 @@ class WalkPolicy:
 class K1:
     """K1 한 대와 콘, 움직이는 상대가 있는 세계."""
 
-    def __init__(self, cones=(), rivals=0, policy="walk_natural", payload=PAYLOAD_KG, friction=None, pose=(0, 0, 0)):
+    def __init__(self, cones=(), rivals=0, policy="walk_natural", payload=PAYLOAD_KG, friction=None, pose=(0, 0, 0),
+                 rough=0.0, seed=0):
         spec = mujoco.MjSpec.from_file(str(ASSETS / MODEL))
+        if rough:
+            bumps(spec, rough, seed)
         if payload:
             r = 0.05
             i = 0.4 * payload * r * r
@@ -147,7 +168,7 @@ class K1:
         # 발바닥이 바닥에 닿는 높이에서 시작한다.
         foot = min(self._lowest(g) for g in range(m.ngeom)
                    if m.geom_contype[g] and "ankle_roll" in m.body(m.geom_bodyid[g]).name)
-        self.data.qpos[2] -= foot - 0.002
+        self.data.qpos[2] -= foot - 0.002 - rough / 2  # 튀어나온 곳에 발이 박히지 않게
         mujoco.mj_forward(m, self.data)
         self.touched = False
 

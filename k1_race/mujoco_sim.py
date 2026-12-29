@@ -22,9 +22,9 @@ from .sim import ROBOT, Sim, demo_track, run_panel
 
 
 class MujocoSim(Sim):
-    def __init__(self, core, seed=0, cones=(), rivals=(), **kw):
+    def __init__(self, core, seed=0, cones=(), rivals=(), terrain_seed=0, **kw):
         super().__init__(core, seed, cones, rivals)
-        self.k1 = K1(self.cones, len(self.rivals), pose=(self.x, self.y, self.yaw), **kw)
+        self.k1 = K1(self.cones, len(self.rivals), pose=(self.x, self.y, self.yaw), seed=terrain_seed, **kw)
         self.body_t = 0.0
         self.on_policy_step = None
 
@@ -54,7 +54,7 @@ class MujocoSim(Sim):
         self.max_d = max(self.max_d, abs(self.world.project((self.x, self.y))[1]))
 
 
-def setup(seed, laps, tmp, vmax=None, **kw):
+def setup(seed, laps, tmp, vmax=None, terrain_seed=0, **kw):
     rng = random.Random(seed)
     robot = dict(load_robot(ROBOT), race_laps=laps)
     if vmax:
@@ -65,13 +65,14 @@ def setup(seed, laps, tmp, vmax=None, **kw):
     core = RaceCore(path, robot, tmp)
     gap = track.length / 4
     cones = [(8 + k * gap + rng.uniform(0, gap / 2), rng.uniform(-0.8, 0.8), 0.2) for k in range(4)]
-    return MujocoSim(core, seed, cones, [[6.0, rng.choice([-1.6, 1.6]), rng.uniform(0.4, 0.6)]], **kw)
+    return MujocoSim(core, seed, cones, [[6.0, rng.choice([-1.6, 1.6]), rng.uniform(0.4, 0.6)]],
+                     terrain_seed=terrain_seed, **kw)
 
 
 def race(job):
-    seed, laps, vmax, payload, friction = job
+    seed, laps, vmax, payload, friction, rough = job
     with tempfile.TemporaryDirectory() as tmp:
-        sim = setup(seed, laps, tmp, vmax, payload=payload, friction=friction)
+        sim = setup(seed, laps, tmp, vmax, payload=payload, friction=friction, rough=rough, terrain_seed=seed)
         core = sim.core
         sim.step()
         core.start()
@@ -181,13 +182,15 @@ def main():
     ap.add_argument("--vmax", type=float)
     ap.add_argument("--payload", type=float, default=PAYLOAD_KG)
     ap.add_argument("--friction", type=float)
+    ap.add_argument("--rough", type=float, default=0.0, help="땅의 높낮이 차이 [m]")
     ap.add_argument("--video")
     ap.add_argument("--panel", action="store_true")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--track", default="runs/demo/track.json")
     args = ap.parse_args()
     if args.races:
-        jobs = [(args.first_seed + k, args.laps, args.vmax, args.payload, args.friction) for k in range(args.races)]
+        jobs = [(args.first_seed + k, args.laps, args.vmax, args.payload, args.friction, args.rough)
+                for k in range(args.races)]
         with ProcessPoolExecutor(max(1, (os.cpu_count() or 4) - 3)) as pool:
             rows = list(pool.map(race, jobs))
         for row in rows:
