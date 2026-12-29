@@ -1,0 +1,10 @@
+__pycache__/
+.pytest_cache/
+build/
+install/
+log/
+runs/
+backups/
+.claude/
+.venv/
+external/
