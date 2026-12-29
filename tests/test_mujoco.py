@@ -2,12 +2,7 @@ import math
 
 import pytest
 
-pytest.importorskip("mujoco")
-pytest.importorskip("onnxruntime")
-from k1_race import mujoco_k1  # noqa: E402
-
-if not mujoco_k1.ASSETS.exists():
-    pytest.skip("scripts/fetch_k1.sh 를 먼저 실행하세요", allow_module_level=True)
+from k1_race import mujoco_k1
 
 
 def test_walks_at_commanded_speed():

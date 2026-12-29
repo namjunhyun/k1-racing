@@ -8,9 +8,7 @@ import pytest
 
 os.environ["ROS_AUTOMATIC_DISCOVERY_RANGE"] = "LOCALHOST"
 os.environ["ROS_DOMAIN_ID"] = "87"
-rclpy = pytest.importorskip("rclpy")
-pytest.importorskip("ai_sapiens_interfaces", reason="colcon build 뒤 source install/setup.bash 필요")
-
+import rclpy  # noqa: E402
 from ai_sapiens_interfaces.msg import ApiHeartbeat, ModeStatus  # noqa: E402
 from ai_sapiens_interfaces.srv import SetModeByName  # noqa: E402
 from geometry_msgs.msg import Twist  # noqa: E402
