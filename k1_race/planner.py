@@ -17,6 +17,7 @@ LATERAL_ACCEL = 1.0  # [m/s^2]
 FOLLOW_GAP = 1.2     # 몸통 사이 목표 간격 [m]
 PASS_MARGIN = 1.5    # 추월 후 앞서야 하는 거리 [m]
 SIDESTEP = 0.2       # 막혔을 때 옆걸음 속도 [m/s]
+SIDESTEP_MAX = 0.45  # 경사에서는 0.3 이하의 옆걸음이 제자리걸음이 된다. 이 값까지 조금씩 키운다 [m/s]
 MIN_CLEARANCE = 0.3  # 구간에서 정한 여유로 길이 없을 때 쓰는 최소 여유 [m]
 SQUEEZE_SPEED = 0.3  # 그때의 속도 상한 [m/s]
 COMMIT_GAP = 4.0     # 이보다 가까운 정지 장애물 앞에서는 피하는 쪽을 바꾸지 않는다 [m]
@@ -60,6 +61,7 @@ class Planner:
         self._target = None
         self._passing = False
         self._slide = None  # 하고 있는 옆걸음의 목표 자리
+        self._push = SIDESTEP
         self._w = 0.0
         self.mpc.reset()
 
@@ -89,7 +91,7 @@ class Planner:
             step = self._sidestep(s, d, yaw, [self._slide], obs) if v < 0.3 else None
             if step:
                 return step
-            self._slide = None
+            self._slide, self._push = None, SIDESTEP
             self.mpc.reset()
 
         # 앞에서 같은 방향으로 가는 가장 가까운 로봇
@@ -166,7 +168,8 @@ class Planner:
             if clear and self._free_length(ahead, ds, 0.3, obs, clearance, d_t, d_t, slide[-1]) >= 1.5:
                 heading = float(tr.heading(s))
                 error = (heading - yaw + math.pi) % (2 * math.pi) - math.pi
-                side = math.copysign(SIDESTEP, d_t - d)
+                self._push = min(SIDESTEP_MAX, self._push + 0.005)
+                side = math.copysign(self._push, d_t - d)
                 limit = 0.5 * self._yaw_w[0]
                 self._target = self._slide = d_t
                 return Plan(max(0.0, -side * math.sin(error)), float(np.clip(error, -limit, limit)), "sidestep",

@@ -5,7 +5,7 @@
   .venv/bin/python -m k1_race.mujoco_sim --panel
 
 콘과 상대의 위치는 로봇에 단 라이다(VLP-32C) 점구름에서 찾는다. 자기 위치는 아직 정답에 잡음을 섞어 준다.
-넘어지면 그 경주는 실패로 끝낸다. 기립 동작은 아직 넣지 않았다.
+넘어지면 공식 기립 정책으로 일어나 이어서 달린다. --fall은 경주마다 한 번 세게 밀어 넘어뜨린다.
 """
 import argparse
 import math
@@ -28,7 +28,7 @@ class MujocoSim(Sim):
         super().__init__(core, seed, cones, rivals)
         self.k1 = K1(self.cones, len(self.rivals), pose=(self.x, self.y, self.yaw), seed=terrain_seed, **kw)
         self.body_t = 0.0
-        self.on_policy_step = None
+        self.on_policy_step, self.push = None, (0, 0, 0)
         self.lidar_rng, self.tracker = np.random.default_rng(seed), Tracker()
         self.scan_at, self.seen = -math.inf, []
         self.cloud = self.solid = np.zeros((0, 3))
@@ -51,8 +51,19 @@ class MujocoSim(Sim):
             self.seen = self.tracker.update(self.now, found, at[:2])
         return self.seen, self.now - self.scan_at
 
+    def fall(self):
+        """옆이나 앞뒤에서 0.5초 동안 세게 민다."""
+        a, force = self.rng.uniform(-math.pi, math.pi), self.rng.uniform(400, 560)
+        self.push = (self.now + 0.5, force * math.cos(a), force * math.sin(a))
+
+    def set_mode(self, mode):
+        self.k1.set_mode(mode)  # 옆으로 누워 기립을 거부하면 모드가 그대로 남는다
+        self.mode = self.k1.mode
+
     def move(self, out, walking):
         k1 = self.k1
+        until, fx, fy = self.push
+        k1.data.xfrc_applied[k1.pelvis, :3] = k1.rot @ [fx, fy, 0] if self.now < until else 0
         for i, rival in enumerate(self.rivals):
             k1.move_rival(i, *self.world.to_xy(rival[0], rival[1]))
         cmd = (out.vx, out.vy, out.wz) if walking else (0, 0, 0)
@@ -67,6 +78,7 @@ class MujocoSim(Sim):
         self.yaw, self.tilt = k1.yaw, k1.tilt
         self.v, self.vy = k1.velocity
         self.w = float(k1.gyro[2])
+        self.mode, self.shake = k1.mode, float(np.linalg.norm(k1.gyro))
         self.hit = hit
 
     def score(self):
@@ -93,21 +105,26 @@ def setup(seed, laps, tmp, vmax=None, terrain_seed=0, **kw):
 
 
 def race(job):
-    seed, laps, vmax, payload, friction, rough = job
+    seed, laps, vmax, payload, friction, rough, fall = job
     with tempfile.TemporaryDirectory() as tmp:
         sim = setup(seed, laps, tmp, vmax, payload=payload, friction=friction, rough=rough, terrain_seed=seed)
         core = sim.core
         sim.step()
         core.start()
-        fell = False
+        fall_at = sim.rng.uniform(15, 50) if fall else math.inf
+        falls, down = 0, False
         while sim.now < 180 * laps:
+            if sim.now >= fall_at:
+                sim.fall()
+                fall_at = math.inf
             out = sim.step()
-            fell = sim.tilt > 1.0
-            if fell or out.state == "SAFE_STOP":
+            falls += out.state == "FALLEN" and not down
+            down = out.state in ("FALLEN", "GETUP")
+            if out.state == "SAFE_STOP":
                 break
         core.close()
         return {"seed": seed, "laps": core.laps.laps, "time": round(sim.now, 1), "contacts": sim.contacts,
-                "max_d": round(sim.max_d, 2), "end": "전도" if fell else core.supervisor.reason,
+                "falls": falls, "max_d": round(sim.max_d, 2), "end": core.supervisor.reason,
                 "lap_times": [round(t, 1) for t in core.laps.times]}
 
 
@@ -244,20 +261,22 @@ def main():
     ap.add_argument("--payload", type=float, default=PAYLOAD_KG)
     ap.add_argument("--friction", type=float)
     ap.add_argument("--rough", type=float, default=0.0, help="땅의 높낮이 차이 [m]")
+    ap.add_argument("--fall", action="store_true", help="경주마다 한 번 넘어뜨린다")
     ap.add_argument("--video")
     ap.add_argument("--panel", action="store_true")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--track", default="runs/demo/track.json")
     args = ap.parse_args()
     if args.races:
-        jobs = [(args.first_seed + k, args.laps, args.vmax, args.payload, args.friction, args.rough)
+        jobs = [(args.first_seed + k, args.laps, args.vmax, args.payload, args.friction, args.rough, args.fall)
                 for k in range(args.races)]
         with ProcessPoolExecutor(max(1, (os.cpu_count() or 4) - 3)) as pool:
             rows = list(pool.map(race, jobs))
         for row in rows:
             print(row)
-        good = [r for r in rows if r["laps"] >= args.laps and r["contacts"] == 0 and r["max_d"] <= 2.0]
-        print(f"MuJoCo 무접촉, 무전도, 트랙 안 {args.laps}랩 완주 {len(good)}/{len(rows)}")
+        good = [r for r in rows if r["laps"] >= args.laps and r["contacts"] == 0 and r["max_d"] <= 2.0
+                and (args.fall or r["falls"] == 0)]
+        print(f"MuJoCo 무접촉, {'넘어뜨림,' if args.fall else '무전도,'} 트랙 안 {args.laps}랩 완주 {len(good)}/{len(rows)}")
     if args.video:
         video(args.video, args.first_seed, args.vmax)
     if args.panel:

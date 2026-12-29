@@ -1,0 +1,41 @@
+/**:
+  ros__parameters:
+    common:
+      map_frame: odom
+      lidar_frame: velodyne
+      imu_frame: imu_link
+      base_frame: ""            # 비우면 IMU(골반) 자세를 그대로 낸다
+      visualization_frame: imu
+    preprocess:
+      lidar_type: 2             # 벨로다인
+      scan_line: 32
+      scan_rate: 10
+      timestamp_unit: 0         # 점의 time은 초 단위
+      blind: 0.7                # 로봇 자기 몸
+      blind_for_human_pilots: 0.0
+    mapping:
+      acc_cov: 0.1
+      gyr_cov: 0.1
+      b_acc_cov: 0.0001
+      b_gyr_cov: 0.0001
+      fov_degree: 360.0
+      det_range: 100.0
+      extrinsic_est_en: false
+      # 라이다 위치(골반 IMU 기준). 허리가 0도일 때 MuJoCo 모델에서 잰 값. 실물에서 다시 잰다.
+      extrinsic_T: [0.0, 0.0, 0.62]
+      extrinsic_R: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0]
+    gravity_alignment:
+      enable_gravity_alignment: true
+    filter_size_map: 0.3
+    publish:
+      path_en: true
+      scan_publish_en: true
+      dense_publish_en: true
+      scan_lidarframe_pub_en: false
+      scan_bodyframe_pub_en: false
+      scan_baseframe_pub_en: false
+    point_filter_num_for_preprocessing: 1
+    point_filter_num: 4
+    max_iteration: 4
+    cube_side_length: 200.0
+    verbose: false

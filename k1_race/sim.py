@@ -46,7 +46,7 @@ class Sim:
         self.now, self.contacts, self._touching = 0.0, 0, False
         self.min_room, self.max_d = math.inf, 0.0
         self.mode, self.mode_at = "Velocity", 0.0
-        self.tilt = 0.0
+        self.tilt, self.shake = 0.0, 0.05
         self.faults = {}  # Inputs 항목을 덮어쓴다
         self.blind = False
 
@@ -72,16 +72,14 @@ class Sim:
             rival[0] += rival[2] * DT * rival[3]
         self.pose = (self.x + rng.gauss(0, .03), self.y + rng.gauss(0, .03), self.yaw + rng.gauss(0, .01))
         seen, age = self.sense()
-        link = Inputs(odom_age=0, imu_age=0, operator_age=0, status_age=0, tilt=self.tilt, gyro=0.05,
+        link = Inputs(odom_age=0, imu_age=0, operator_age=0, status_age=0, tilt=self.tilt, gyro=self.shake,
                       mode=self.mode, authority="API", rc_ok=True)
         for key, value in self.faults.items():
             setattr(link, key, value)
         out = self.core.tick(self.now, Sensors(
             *self.pose, self.v, self.w, seen, math.inf if self.blind else age, link))
         if out.mode_request and out.mode_request != self.mode:
-            self.mode, self.mode_at = out.mode_request, self.now
-        if self.mode == "MimicGetUp" and self.now - self.mode_at > 4:
-            self.mode, self.tilt = "Velocity", 0.0
+            self.set_mode(out.mode_request)
         self.move(out, self.mode == "Velocity" and self.tilt < 1)
         self.score()
         return out
@@ -93,7 +91,12 @@ class Sim:
                          o.vy and o.vy + rng.gauss(0, .05), o.r) for o in self.obstacles()
                 if not math.hypot(o.x - self.x, o.y - self.y) >= 12], 0.0
 
+    def set_mode(self, mode):
+        self.mode, self.mode_at = mode, self.now
+
     def move(self, out, walking):
+        if self.mode == "MimicGetUp" and self.now - self.mode_at > 4:
+            self.mode, self.tilt = "Velocity", 0.0
         rng = self.rng
         self.v += ((out.vx if walking else 0) - self.v) * 0.2
         self.vy += ((out.vy if walking else 0) - self.vy) * 0.2

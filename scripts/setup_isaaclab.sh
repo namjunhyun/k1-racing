@@ -12,4 +12,6 @@ export UV_CACHE_DIR=/mnt/data/uv_cache UV_PROJECT_ENVIRONMENT="$root/.venv" UV_H
 cd third_party/IsaacLab
 uv sync --frozen --python 3.12 --extra importers
 uv pip install --python "$UV_PROJECT_ENVIRONMENT/bin/python" --no-deps -e "$root/source/cyclo_lab"
+uv pip install --python "$UV_PROJECT_ENVIRONMENT/bin/python" toml
+uv pip install --python "$UV_PROJECT_ENVIRONMENT/bin/python" --no-deps onnx ml_dtypes onnxruntime
 "$UV_PROJECT_ENVIRONMENT/bin/python" -c "import torch, newton, isaaclab; print('torch', torch.__version__, 'CUDA', torch.cuda.is_available(), 'newton', newton.__version__)"

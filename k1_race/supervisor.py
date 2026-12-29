@@ -18,6 +18,8 @@ STILL_GYRO = 0.3       # [rad/s]
 STILL_HOLD = 1.0
 READY_POSE_TIME = 3.0
 GETUP_TIMEOUT = 20.0
+REFUSED = 1.5          # 이 시간 안에 기립이 시작되지 않으면 옆으로 누운 것으로 본다
+ROLL_TIME = 3.5        # 팔다리를 펴서(ZeroPose) 엎드리거나 눕게 굴린다
 GETUP_TRIES = 3
 REQUEST_PERIOD = 0.5
 SIDE_LIMIT = 0.3       # [m/s]
@@ -175,9 +177,15 @@ class Supervisor:
             if i.mode == "ReadyPose" and now - self._phase_t > READY_POSE_TIME:
                 self._phase, self._phase_t = "MimicGetUp", now
             return self._phase
+        if self._phase == "ZeroPose":
+            if i.mode == "ZeroPose" and now - self._phase_t > ROLL_TIME:
+                self._phase, self._phase_t = "ReadyPose", now
+            return self._phase
         if self._phase == "MimicGetUp":
             if i.mode != "MimicGetUp":
-                return "MimicGetUp"
+                if now - self._phase_t > REFUSED:
+                    self._phase, self._phase_t = "ZeroPose", now
+                return self._phase
             self._phase, self._up_since = "wait", None
             return None
         # 기립 동작이 끝나면 K1이 스스로 Velocity로 돌아온다.

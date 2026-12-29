@@ -33,6 +33,24 @@ python3 -m venv --system-site-packages .venv
 .venv/bin/python -m k1_race.mujoco_sim --video runs/race.mp4
 ```
 
+## 경기장에서 맵 따기 (ROS 2)
+
+![경기장 주행과 SLAM 맵](docs/media/venue_slam.png)
+
+가드레일, 콘, 굴곡진 땅이 있는 시험용 경기장(`k1_race/venue.py`, 한 바퀴 133m)입니다. 실제 대회장 도면이 아닙니다.
+
+```bash
+scripts/sim_slam.sh runs/map1                     # K1이 한 바퀴 돌고 FAST-LIO2가 맵을 만든다(약 3분)
+.venv/bin/python -m k1_race.map_view runs/map1    # 맵 그림과 트랙 파일
+```
+
+- MuJoCo K1이 `/velodyne_points`(10Hz)와 `/imu_sensor_broadcaster/imu`(250Hz)를 내보내고 `/cmd_vel`을 받습니다. 토픽 이름은 실물과 같습니다.
+- 맵을 딸 때 로봇은 정답 위치로 길을 따라가고, FAST-LIO2는 라이다와 IMU만 받습니다. 정답과 비교한 위치 오차는 1회 주행에서 평균 4.0cm, 최대 13cm였습니다.
+- 걸을 때 허리가 최대 19도 돌아 골반 IMU와 상체 라이다의 방향이 어긋납니다. 허리 관절각으로 되돌리지 않으면 같은 오차가 6.7m로 커집니다.
+- [spark-fast-lio](https://github.com/MIT-SPARK/spark-fast-lio)를 빌드한 작업 공간이 필요합니다(`LIO_WS`로 지정).
+
+[주행과 맵 영상](docs/media/venue_slam.mp4), [맵 그림](docs/media/venue_map.jpg), [학습 일지](docs/training_log.md)
+
 ## 실제 K1에서 실행
 
 위치추정(`/race/odom`)과 장애물 인식(`/race/obstacles`) 노드는 아직 없습니다. 둘이 없으면 로봇은 출발하지 않습니다.
@@ -57,7 +75,11 @@ scripts/setup_isaaclab.sh                         # /mnt/data/cyclo_lab에 Isaac
 scripts/train_k1.sh K1-Race-Ground-v0 --num_envs 2048
 ```
 
-눈길과 요철을 넣은 과제는 `training/k1_race_tasks.py`에 있습니다.
+눈길과 요철을 넣은 과제는 `training/k1_race_tasks.py`에 있습니다. ROBOTIS가 배포한 보행 정책에서 이어서 배웁니다. 실패까지 적은 기록은 [학습 일지](docs/training_log.md)에 있습니다.
+
+```bash
+scripts/portfolio.sh <실행 이름> 500 1000 3000     # 비교표, 학습 곡선, 전후 영상
+```
 
 ## 시험
 
