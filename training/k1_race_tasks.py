@@ -16,11 +16,12 @@ import isaaclab.terrains as terrain
 import torch
 import yaml
 from isaaclab.envs import ManagerBasedRLEnv
-from isaaclab.managers import CurriculumTermCfg, ManagerTermBase, ObservationTermCfg, SceneEntityCfg, TerminationTermCfg
+from isaaclab.managers import CurriculumTermCfg, ManagerTermBase, ObservationTermCfg, RewardTermCfg, SceneEntityCfg, TerminationTermCfg
 from isaaclab.terrains import TerrainGeneratorCfg
 from isaaclab.utils import configclass
 from isaaclab_rl.rsl_rl import RslRlMLPModelCfg, RslRlPpoAlgorithmCfg
 from isaaclab_tasks.core.velocity.velocity_env_cfg import MySceneCfg, RoughPhysicsCfg
+from rsl_rl.algorithms import PPO
 from rsl_rl.models import MLPModel
 
 import cyclo_lab.manager_based.locomotion.velocity.mdp as mdp
@@ -32,6 +33,7 @@ OFFICIAL = (Path(__file__).resolve().parent.parent
             / "external/ai_sapiens/ai_sapiens_sim2real/assets/k1/locomotion/velocity/walk_natural")
 DEPLOY = yaml.safe_load((OFFICIAL / "params/sim2real.yaml").read_text())
 HISTORY = 5
+CRITIC_LR = 1e-3
 WARMUP = 40 * 44  # 정책을 묶어 두는 호출 수. 한 회차에 걷기 24번, 갱신 20번 부른다
 
 
@@ -67,6 +69,23 @@ class OfficialActor(MLPModel):
 
     def get_latent(self, obs, masks=None, hidden_state=None):
         return super().get_latent(obs, masks, hidden_state)[..., self.order]
+
+
+class TwoRateAdam(torch.optim.Adam):
+    """정책은 PPO가 정한 작은 폭으로, 점수 예측망은 늘 CRITIC_LR로 갱신한다."""
+
+    def step(self, closure=None):
+        self.param_groups[1]["lr"] = CRITIC_LR
+        return super().step(closure)
+
+
+class FineTunePPO(PPO):
+    """폭을 같이 쓰면 정책을 지키려 줄인 폭(1e-5) 때문에 점수 예측이 뒤처지고, 틀린 채점으로 정책이 서서히 나빠진다."""
+
+    def __init__(self, *args, **kw):
+        super().__init__(*args, **kw)
+        self.optimizer = TwoRateAdam([{"params": list(self.actor.parameters())},
+                                      {"params": list(self.critic.parameters())}], lr=self.learning_rate)
 
 
 def _smoothstep(v):
@@ -199,6 +218,8 @@ class K1RaceGroundEnvCfg(K1Rev3FlatEnvCfg):
         # 이 물리 엔진은 중력 벡터를 단위 길이가 아닌 9.81로 준다. 제곱하는 벌점이라 96배가 되므로 되돌린다.
         self.rewards.feet_orientation_l2.weight = -0.2 / 9.81**2
         self.rewards.joint_deviation_arm_lateral.weight *= 0.25
+        # 공식 걸음은 1.8m/s부터 발목이 모터 최고 속도(11.5rad/s)를 넘는다. 실물이 낼 수 있는 걸음으로 빨라지게 한다.
+        self.rewards.dof_vel_limits = RewardTermCfg(func=mdp.joint_vel_limits, weight=-1.0, params={"soft_ratio": 0.9})
 
         # 미끄러움: 눈과 얼음부터 마른 바닥까지
         friction = self.events.physics_material.params
@@ -225,8 +246,9 @@ class K1RaceGroundPPOCfg(K1Rev3FlatPPORunnerCfg):
         distribution_cfg=RslRlMLPModelCfg.GaussianDistributionCfg(init_std=0.25))
     critic = RslRlMLPModelCfg(hidden_dims=[512, 256, 128], activation="elu")
     algorithm = RslRlPpoAlgorithmCfg(
-        value_loss_coef=1.0, use_clipped_value_loss=True, clip_param=0.2, entropy_coef=0.004, num_learning_epochs=5,
-        num_mini_batches=4, learning_rate=5.0e-5, schedule="adaptive", gamma=0.99, lam=0.95, desired_kl=0.006,
+        class_name="k1_race_tasks:FineTunePPO",
+        value_loss_coef=1.0, use_clipped_value_loss=True, clip_param=0.2, entropy_coef=0.002, num_learning_epochs=5,
+        num_mini_batches=4, learning_rate=5.0e-5, schedule="adaptive", gamma=0.99, lam=0.95, desired_kl=0.008,
         max_grad_norm=1.0)
 
 
