@@ -70,17 +70,14 @@ class Sim:
             gap = float(self.world.delta(s, rival[0]))
             rival[3:] = [not (0 < gap < 1.5 and abs(d - rival[1]) < 1.0)]
             rival[0] += rival[2] * DT * rival[3]
-        truth = self.obstacles()
-        seen = [Obstacle(o.x + rng.gauss(0, .03), o.y + rng.gauss(0, .03), o.vx and o.vx + rng.gauss(0, .05),
-                         o.vy and o.vy + rng.gauss(0, .05), o.r) for o in truth
-                if not math.hypot(o.x - self.x, o.y - self.y) >= 12]
+        self.pose = (self.x + rng.gauss(0, .03), self.y + rng.gauss(0, .03), self.yaw + rng.gauss(0, .01))
+        seen, age = self.sense()
         link = Inputs(odom_age=0, imu_age=0, operator_age=0, status_age=0, tilt=self.tilt, gyro=0.05,
                       mode=self.mode, authority="API", rc_ok=True)
         for key, value in self.faults.items():
             setattr(link, key, value)
         out = self.core.tick(self.now, Sensors(
-            self.x + rng.gauss(0, .03), self.y + rng.gauss(0, .03), self.yaw + rng.gauss(0, .01), self.v, self.w,
-            seen, math.inf if self.blind else 0.0, link))
+            *self.pose, self.v, self.w, seen, math.inf if self.blind else age, link))
         if out.mode_request and out.mode_request != self.mode:
             self.mode, self.mode_at = out.mode_request, self.now
         if self.mode == "MimicGetUp" and self.now - self.mode_at > 4:
@@ -88,6 +85,13 @@ class Sim:
         self.move(out, self.mode == "Velocity" and self.tilt < 1)
         self.score()
         return out
+
+    def sense(self):
+        """2D 시뮬에는 라이다가 없다. 정답 위치에 잡음을 섞어 준다."""
+        rng = self.rng
+        return [Obstacle(o.x + rng.gauss(0, .03), o.y + rng.gauss(0, .03), o.vx and o.vx + rng.gauss(0, .05),
+                         o.vy and o.vy + rng.gauss(0, .05), o.r) for o in self.obstacles()
+                if not math.hypot(o.x - self.x, o.y - self.y) >= 12], 0.0
 
     def move(self, out, walking):
         rng = self.rng

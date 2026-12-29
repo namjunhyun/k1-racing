@@ -4,6 +4,7 @@
   .venv/bin/python -m k1_race.mujoco_sim --video runs/race.mp4
   .venv/bin/python -m k1_race.mujoco_sim --panel
 
+콘과 상대의 위치는 로봇에 단 라이다(VLP-32C) 점구름에서 찾는다. 자기 위치는 아직 정답에 잡음을 섞어 준다.
 넘어지면 그 경주는 실패로 끝낸다. 기립 동작은 아직 넣지 않았다.
 """
 import argparse
@@ -17,6 +18,7 @@ from pathlib import Path
 import numpy as np
 
 from .core import RaceCore, load_robot
+from .lidar import Tracker, detect
 from .mujoco_k1 import K1, PAYLOAD_KG
 from .sim import ROBOT, Sim, demo_track, run_panel
 
@@ -27,6 +29,27 @@ class MujocoSim(Sim):
         self.k1 = K1(self.cones, len(self.rivals), pose=(self.x, self.y, self.yaw), seed=terrain_seed, **kw)
         self.body_t = 0.0
         self.on_policy_step = None
+        self.lidar_rng, self.tracker = np.random.default_rng(seed), Tracker()
+        self.scan_at, self.seen = -math.inf, []
+        self.cloud = self.solid = np.zeros((0, 3))
+
+    def sense(self):
+        """10Hz로 돌며 콘과 상대를 찾는다. 정답 위치는 쓰지 않는다."""
+        if self.now - self.scan_at > 0.1 - 1e-6:
+            self.scan_at = self.now
+            k1 = self.k1
+            head = k1.data.body("payload")
+            # 추정한 위치와 방향으로 옮긴다. 기울기는 IMU에서 온다고 보고 잡음을 넣는다.
+            x, y, yaw = self.pose
+            err = self.lidar_rng.normal(0, 0.005, 2)
+            turn = yaw - self.yaw
+            rot = np.array([[math.cos(turn), -math.sin(turn), err[1]], [math.sin(turn), math.cos(turn), -err[0]],
+                            [-err[1], err[0], 1]]) @ head.xmat.reshape(3, 3)
+            at = head.xpos + [x - self.x, y - self.y, 0]
+            self.cloud = k1.scan(self.lidar_rng) @ rot.T + at
+            found, self.solid = detect(self.cloud, at[:2])
+            self.seen = self.tracker.update(self.now, found, at[:2])
+        return self.seen, self.now - self.scan_at
 
     def move(self, out, walking):
         k1 = self.k1
@@ -95,6 +118,36 @@ def mujoco_png(path, pixels):
                     "-i", "-", str(path)], input=pixels.tobytes(), check=True)
 
 
+def radar(sim, size=300, reach=8.0):
+    """라이다로 본 것만 위에서 그린다. 위쪽이 로봇 앞이다."""
+    from PIL import Image, ImageDraw
+    img = Image.new("RGB", (size, size), (12, 16, 24))
+    pen = ImageDraw.Draw(img)
+    c, s = math.cos(sim.yaw), math.sin(sim.yaw)
+    scale = size / 2 / reach
+
+    def at(xy):
+        d = np.atleast_2d(np.asarray(xy, float)[..., :2]) - (sim.x, sim.y)
+        return np.column_stack([size / 2 + (s * d[:, 0] - c * d[:, 1]) * scale,
+                                size / 2 - (c * d[:, 0] + s * d[:, 1]) * scale])
+    pen.point([tuple(q) for q in at(sim.cloud[::3])], (60, 110, 150))
+    pen.point([tuple(q) for q in at(sim.solid)], (255, 255, 255))
+    for o in sim.seen:
+        x, y = at((o.x, o.y))[0]
+        color = (90, 160, 255) if o.r > 0.3 else (255, 140, 30)
+        pen.ellipse([x - o.r * scale, y - o.r * scale, x + o.r * scale, y + o.r * scale], outline=color, width=2)
+        pen.text((x + 9, y - 6), f"ROBOT {o.speed:.1f}m/s" if o.r > 0.3 else "CONE", color)
+    plan = sim.core.plan
+    if plan and plan.path:
+        pen.line([tuple(q) for q in at(plan.path)], (80, 255, 110), 3)
+        pen.text((8, size - 18), f"MPC {plan.mode} {sim.v:.1f}m/s", (80, 255, 110))
+    x, y = size / 2, size / 2
+    pen.polygon([(x, y - 7), (x - 5, y + 5), (x + 5, y + 5)], (255, 255, 255))
+    pen.text((8, 6), "VLP-32C", (200, 210, 220))
+    pen.rectangle([0, 0, size - 1, size - 1], outline=(120, 130, 140))
+    return np.asarray(img)
+
+
 def video(path, seed, vmax):
     """한 바퀴를 따라가며 찍는다. 같은 이름의 .json(주행 기록)과 .png(위에서 본 사진)도 남긴다."""
     import json
@@ -105,7 +158,7 @@ def video(path, seed, vmax):
         sim = setup(seed, 1, tmp, vmax)
         w, h = 960, 540
         sim.k1.model.vis.global_.offwidth, sim.k1.model.vis.global_.offheight = w, h
-        renderer = mujoco.Renderer(sim.k1.model, h, w)
+        renderer = mujoco.Renderer(sim.k1.model, h, w, max_geom=9000)
         cam = mujoco.MjvCamera()
         cam.distance, cam.elevation = 5.5, -22
         cam.azimuth = math.degrees(sim.yaw)
@@ -136,8 +189,13 @@ def video(path, seed, vmax):
                     if math.dist(a, sim.k1.data.qpos[:2]) < reach:
                         mark(scene, mujoco.mjtGeom.mjGEOM_CAPSULE, [.04, 0, 0], [0, 0, 0], [1, 1, 1, 1],
                              ([*a, .02], [*b, .02]))
-            for x, y in (sim.core.plan.path if sim.core.plan else [])[::2]:
+            for x, y in sim.core.plan.path if sim.core.plan else []:
                 mark(scene, mujoco.mjtGeom.mjGEOM_SPHERE, [.05, 0, 0], [x, y, .03], [.3, 1, .4, 1])
+            near = sim.cloud[np.hypot(*(sim.cloud[:, :2] - (sim.x, sim.y)).T) < 9]
+            for q in near[::max(1, len(near) // 2500)]:
+                mark(scene, mujoco.mjtGeom.mjGEOM_SPHERE, [.012, 0, 0], q, [.2, .8, 1, 1])
+            for q in sim.solid[::max(1, len(sim.solid) // 800)]:
+                mark(scene, mujoco.mjtGeom.mjGEOM_SPHERE, [.018, 0, 0], q, [1, .15, .15, 1])
 
         def draw():
             count[0] += 1
@@ -148,7 +206,10 @@ def video(path, seed, vmax):
             cam.azimuth += 0.03 * turn
             renderer.update_scene(sim.k1.data, cam, options)
             paint(renderer.scene, 25)
-            ff.stdin.write(renderer.render().tobytes())
+            frame = renderer.render().copy()
+            inset = radar(sim)
+            frame[10:10 + len(inset), w - 10 - len(inset):w - 10] = inset
+            ff.stdin.write(frame.tobytes())
         sim.on_policy_step = draw
         sim.step()
         sim.core.start()

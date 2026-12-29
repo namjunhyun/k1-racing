@@ -111,7 +111,7 @@ class RaceCore:
         if q.obstacle_age > 0.5 or bad:  # 앞을 못 보거나 값이 깨졌으면 달리지 않는다.
             s, d = self.track.project((q.x, q.y), self.planner._s)
             return Plan(0.0, 0.0, "blind", [], 0.0, s, d)
-        return self.planner.plan(q.x, q.y, q.yaw, q.v, q.obstacles)
+        return self.planner.plan(q.x, q.y, q.yaw, q.v, q.obstacles, q.wz if math.isfinite(q.wz) else 0.0)
 
     # --- 명령 ---
     def start(self):
