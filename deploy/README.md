@@ -5,34 +5,37 @@
 
 ## 설치
 
-K1에서(컨테이너 밖):
+랜선으로 직접 연결한 PC에서 복사하면 K1에 인터넷이 없어도 됩니다. `k1`은 `root@k1-<일련번호>.local`입니다([공식 접속 안내](https://docs.robotis.com/docs/systems/aisapiens/development_guide/ssh)).
 
 ```bash
-git clone https://github.com/namjunhyun/k1-racing.git && cd k1-racing
-deploy/install_k1.sh <K1의 ai_sapiens 저장소 경로>
+ssh k1 mkdir -p /data/k1-racing
+scp -r deploy policies k1:/data/k1-racing/
+ssh k1 /data/k1-racing/deploy/install_k1.sh /data/ai_sapiens
 ```
 
 공식 설정의 `velocity_walk_natural`이 읽는 정책 한 줄만 바꿉니다. 원래 설정은 `k1_config.yaml.before_race`에 남습니다.
 
 ```bash
-deploy/install_k1.sh <경로> --undo   # 공식 정책으로 되돌리기
+/data/k1-racing/deploy/install_k1.sh /data/ai_sapiens --undo   # 공식 정책으로 되돌리기
 ```
 
 공식 설치처럼 `--symlink-install`로 빌드했다고 봅니다. 아래 1번 로그에 `k1_race_v1`이 안 보이면 컨테이너에서 `cb`로 다시 빌드합니다.
 
 ## 시작
 
-로봇은 하네스에 매달고 Damping 상태로 둡니다. 컨테이너 안에서 합니다.
+로봇은 하네스에 매달고 Damping 상태로 둡니다.
 
 1. **관절 명령을 끄고 확인.** 자동으로 떠 있는 sim2real을 먼저 멈춥니다. 두 개가 같이 돌면 안 됩니다.
 
    ```bash
-   s6-svc -d /run/service/ai_sapiens_sim2real
+   cycloctl service status
+   cycloctl service stop --container ai_sapiens --name ai_sapiens_sim2real
+   docker exec -it ai_sapiens bash    # 아래는 컨테이너 안
    ros2 launch ai_sapiens_sim2real ai_sapiens_sim2real.launch.py command_publisher_enabled:=false
    ```
 
    로그에 `k1_race_v1` 경로가 나오고 오류가 없어야 합니다. 처음에는 TensorRT 변환에 몇 초 걸립니다.
-2. Ctrl-C 뒤 `command_publisher_enabled:=false`를 빼고 다시 실행합니다.
+2. Ctrl-C로 끄고 컨테이너 밖에서 `cycloctl service start --container ai_sapiens --name ai_sapiens_sim2real`.
 
 ## 조종기 (RadioMaster Pocket 기본 설정)
 
