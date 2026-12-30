@@ -68,6 +68,12 @@ K1_PANEL_PASSWORD='정한 비밀번호' ros2 run k1_race race --ros-args \
 
 - 노드를 실행하는 파이썬에 `osqp`가 있어야 합니다(ROS 저장소에 없어 pip로 설치).
 
+## 달리기 정책
+
+![공식 정책과 비교](docs/media/policy_compare.png)
+
+공식 보행 정책에서 이어 배운 `policies/k1_race_v1`은 시뮬에서 요철과 미끄럼을 견디며 2.5m/s로 걷습니다. 보상, 벌점, 험지, 비교 결과는 [보행 정책 문서](docs/walking_policy.md)에 정리했습니다. 실물에서는 아직 시험하지 않았습니다.
+
 ## 달리기 학습
 
 ```bash

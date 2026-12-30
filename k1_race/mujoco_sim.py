@@ -89,9 +89,9 @@ class MujocoSim(Sim):
         self.max_d = max(self.max_d, abs(self.world.project((self.x, self.y))[1]))
 
 
-def setup(seed, laps, tmp, vmax=None, terrain_seed=0, **kw):
+def setup(seed, laps, tmp, vmax=None, terrain_seed=0, robot=ROBOT, **kw):
     rng = random.Random(seed)
-    robot = dict(load_robot(ROBOT), race_laps=laps)
+    robot = dict(load_robot(robot), race_laps=laps)
     if vmax:
         robot["verified_vmax"] = vmax
     path = Path(tmp) / "track.json"
@@ -105,9 +105,10 @@ def setup(seed, laps, tmp, vmax=None, terrain_seed=0, **kw):
 
 
 def race(job):
-    seed, laps, vmax, payload, friction, rough, fall = job
+    seed, laps, vmax, payload, friction, rough, fall, policy, robot = job
     with tempfile.TemporaryDirectory() as tmp:
-        sim = setup(seed, laps, tmp, vmax, payload=payload, friction=friction, rough=rough, terrain_seed=seed)
+        sim = setup(seed, laps, tmp, vmax, payload=payload, friction=friction, rough=rough, terrain_seed=seed,
+                    policy=policy, robot=robot)
         core = sim.core
         sim.step()
         core.start()
@@ -165,14 +166,14 @@ def radar(sim, size=300, reach=8.0):
     return np.asarray(img)
 
 
-def video(path, seed, vmax):
+def video(path, seed, vmax, **kw):
     """한 바퀴를 따라가며 찍는다. 같은 이름의 .json(주행 기록)과 .png(위에서 본 사진)도 남긴다."""
     import json
     import subprocess
 
     import mujoco
     with tempfile.TemporaryDirectory() as tmp:
-        sim = setup(seed, 1, tmp, vmax)
+        sim = setup(seed, 1, tmp, vmax, **kw)
         w, h = 960, 540
         sim.k1.model.vis.global_.offwidth, sim.k1.model.vis.global_.offheight = w, h
         renderer = mujoco.Renderer(sim.k1.model, h, w, max_geom=9000)
@@ -262,13 +263,16 @@ def main():
     ap.add_argument("--friction", type=float)
     ap.add_argument("--rough", type=float, default=0.0, help="땅의 높낮이 차이 [m]")
     ap.add_argument("--fall", action="store_true", help="경주마다 한 번 넘어뜨린다")
+    ap.add_argument("--policy", default="walk_natural", type=lambda p: str(Path(p).resolve()) if Path(p).exists() else p)
+    ap.add_argument("--robot", default=ROBOT, help="정책에 맞는 회전 설정")
     ap.add_argument("--video")
     ap.add_argument("--panel", action="store_true")
     ap.add_argument("--port", type=int, default=8080)
     ap.add_argument("--track", default="runs/demo/track.json")
     args = ap.parse_args()
     if args.races:
-        jobs = [(args.first_seed + k, args.laps, args.vmax, args.payload, args.friction, args.rough, args.fall)
+        jobs = [(args.first_seed + k, args.laps, args.vmax, args.payload, args.friction, args.rough, args.fall,
+                 args.policy, args.robot)
                 for k in range(args.races)]
         with ProcessPoolExecutor(max(1, (os.cpu_count() or 4) - 3)) as pool:
             rows = list(pool.map(race, jobs))
@@ -278,7 +282,8 @@ def main():
                 and (args.fall or r["falls"] == 0)]
         print(f"MuJoCo 무접촉, {'넘어뜨림,' if args.fall else '무전도,'} 트랙 안 {args.laps}랩 완주 {len(good)}/{len(rows)}")
     if args.video:
-        video(args.video, args.first_seed, args.vmax)
+        video(args.video, args.first_seed, args.vmax, policy=args.policy, robot=args.robot, rough=args.rough,
+              friction=args.friction)
     if args.panel:
         run_panel(MujocoSim, args.track, args.port)
 
