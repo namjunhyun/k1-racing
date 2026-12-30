@@ -33,6 +33,7 @@ def main():
         name, _, policy = item.partition("=")
         policy = str(Path(policy).resolve()) if Path(policy).exists() else policy
         k1 = K1((), policy=policy, rough=args.rough, friction=args.friction, seed=args.seed, pose=(-8, 0, 0))
+        k1.policy.high[0] = max(k1.policy.high[0], args.speed)
         k1.model.vis.global_.offwidth, k1.model.vis.global_.offheight = W, H
         cam = mujoco.MjvCamera()
         cam.distance, cam.elevation, cam.azimuth = 3.6, -12, 110
@@ -50,7 +51,8 @@ def main():
         for run in runs:
             name, k1, renderer, cam, fell = run
             turn = 1.5 * math.atan2(math.sin(-k1.yaw), math.cos(-k1.yaw))  # 앞을 보고 곧게 걷게 한다
-            k1.step((args.speed, 0, turn) if fell is None else (0, 0, 0))
+            # 멈춘 상태에서 2m/s 이상을 갑자기 주면 두 정책 모두 출발하지 않는다. 1.5m/s^2로 올린다.
+            k1.step((min(args.speed, 1.5 * t), 0, turn) if fell is None else (0, 0, 0))
             if fell is None and k1.tilt > 1.0:
                 run[4] = fell = t
                 k1.set_mode("Damping")
