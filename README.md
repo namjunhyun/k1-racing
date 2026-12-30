@@ -53,7 +53,16 @@ scripts/sim_slam.sh runs/map1                     # K1이 한 바퀴 돌고 FAST
 
 ## 실제 K1에서 실행
 
-위치추정(`/race/odom`)과 장애물 인식(`/race/obstacles`) 노드는 아직 없습니다. 둘이 없으면 로봇은 출발하지 않습니다.
+위치추정(`/race/odom`)과 장애물 인식(`/race/obstacles`)이 없으면 로봇은 출발하지 않습니다. 두 노드는 시뮬레이션에서만 확인했습니다.
+
+| 노드 | 입력 | 출력 |
+|---|---|---|
+| `ros2 run k1_race localizer` | `/gps/position`(트랙 좌표 PointStamped), IMU, `/cmd_vel` | `/race/odom` |
+| `ros2 run k1_race lidar` | `/velodyne_points`(PointCloud2), IMU, `/joint_states`(허리 각도), `/race/odom` | `/race/obstacles` |
+
+실물에서 쓰기 전에 할 일: GPS 위경도를 트랙 좌표로 바꾸는 노드, 출발 전 방향 맞추기(`yaw_offset`), 라이다 장착 위치(`mount`) 실측, 허리가 왼쪽으로 돌 때 `waist_yaw_joint`가 +인지 확인.
+
+라이다 노드는 허리 각도로 점을 골반 방향으로 되돌립니다. MuJoCo K1이 1.0m/s로 걸을 때 콘 위치 오차는 평균 46cm에서 8cm로 줄었습니다(2.5~8m 거리의 콘, 148번 스캔).
 
 ```bash
 scripts/build_ros.sh

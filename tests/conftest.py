@@ -35,7 +35,7 @@ collect_ignore = []
 if not (_ready("mujoco", "onnxruntime") and (Path(__file__).parent.parent / "external" / "ai_sapiens").exists()):
     collect_ignore.append("test_mujoco.py")
 if not _ready("rclpy", "ai_sapiens_interfaces"):
-    collect_ignore.append("test_ros_node.py")
+    collect_ignore += ["test_ros_node.py", "test_sensor_nodes.py"]
 
 
 def pytest_report_header():
