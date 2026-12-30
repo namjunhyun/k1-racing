@@ -64,12 +64,7 @@ class Sim:
     def step(self):
         self.now += DT
         rng = self.rng
-        s, d = self.world.project((self.x, self.y))
-        for rival in self.rivals:
-            # 상대도 앞에 사람이 넘어져 있으면 선다. 뒤에서 밟고 지나가지는 않는다.
-            gap = float(self.world.delta(s, rival[0]))
-            rival[3:] = [not (0 < gap < 1.5 and abs(d - rival[1]) < 1.0)]
-            rival[0] += rival[2] * DT * rival[3]
+        self.move_rivals()
         self.pose = (self.x + rng.gauss(0, .03), self.y + rng.gauss(0, .03), self.yaw + rng.gauss(0, .01))
         seen, age = self.sense()
         link = Inputs(odom_age=0, imu_age=0, operator_age=0, status_age=0, tilt=self.tilt, gyro=self.shake,
@@ -83,6 +78,14 @@ class Sim:
         self.move(out, self.mode == "Velocity" and self.tilt < 1)
         self.score()
         return out
+
+    def move_rivals(self):
+        s, d = self.world.project((self.x, self.y))
+        for rival in self.rivals:
+            # 상대도 앞에 사람이 넘어져 있으면 선다. 뒤에서 밟고 지나가지는 않는다.
+            gap = float(self.world.delta(s, rival[0]))
+            rival[3:] = [not (0 < gap < 1.5 and abs(d - rival[1]) < 1.0)]
+            rival[0] += rival[2] * DT * rival[3]
 
     def sense(self):
         """2D 시뮬에는 라이다가 없다. 정답 위치에 잡음을 섞어 준다."""

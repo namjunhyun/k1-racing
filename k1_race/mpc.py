@@ -38,9 +38,10 @@ class MPC:
             out.append(self._step(out[-1], q))
         return np.array(out)
 
-    def solve(self, state, pts, cap, stop, obstacles):
+    def solve(self, state, pts, cap, stop, obstacles, sides=None):
         """state [x,y,yaw,v,w], pts 따라갈 길, cap 속도 상한, stop 넘으면 안 되는 길 위 거리.
 
+        sides: 길의 각 점에서 트랙 끝까지 남은 (오른쪽, 왼쪽) 폭. 장애물에 밀려도 이 밖으로는 나가지 않는다.
         obstacles: [(x, y, vx, vy, 필요한 중심 간격)]. 돌려주는 값: (vx, wz, 예측 궤적) 또는 None.
         """
         # 로봇을 원점으로 옮겨 푼다. 좌표가 크면 풀이 오차도 커진다.
@@ -62,11 +63,12 @@ class MPC:
         at, speed = np.array(go).T
         ref = np.column_stack([np.interp(at, arc, pts[:, 0]), np.interp(at, arc, pts[:, 1]),
                                np.interp(at, arc, yaw), speed, np.gradient(np.interp(at, arc, yaw), DT)])
+        edge = None if sides is None else np.column_stack([np.interp(at, arc, q) for q in sides])
         first = self.u[0] if self.u is not None else np.array([z0[3], z0[4]])
         u = np.vstack([self.u[1:], self.u[-1:]]) if self.u is not None else ref[:, 3:]
         for _ in range(2):
             z = self._roll(z0, u)
-            u = self._qp(z0, z, u, ref, first, cap, obstacles)
+            u = self._qp(z0, z, u, ref, first, cap, obstacles, edge)
             if u is None:
                 self.u = None
                 return None
@@ -75,7 +77,7 @@ class MPC:
         z[:, :2] += home
         return min(max(float(u[0, 0]), 0.0), cap), float(u[0, 1]), z
 
-    def _qp(self, z0, z, u, ref, first, cap, obstacles):
+    def _qp(self, z0, z, u, ref, first, cap, obstacles, edge):
         nz, nu = N * NX, N * NU
         size = nz + nu + N  # 마지막은 여유를 어긴 양
         cost, lin = np.zeros((size, size)), np.zeros(size)
@@ -141,6 +143,12 @@ class MPC:
             row = np.zeros(size)
             row[nz + nu + k] = 1
             add(row, 0.0, np.inf)
+            if edge is not None:  # 트랙 끝. 장애물 여유보다 두 배 강하게 지킨다.
+                for sign, room in zip((-1, 1), edge[k]):
+                    row = np.zeros(size)
+                    row[i:i + 2] = sign * -s, sign * c
+                    row[nz + nu + k] = -0.5
+                    add(row, -np.inf, sign * float(c * ref[k, 1] - s * ref[k, 0]) + room)
             # 장애물: 지금 예측 위치에서 본 바깥쪽 반평면
             t = (k + 1) * DT
             for ox, oy, vx, vy, need in obstacles:

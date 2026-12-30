@@ -243,8 +243,16 @@ class K1:
                           rgba=[1, .4, 0, 1])
         for k in range(rivals):
             body = spec.worldbody.add_body(name=f"rival{k}", mocap=True, pos=[0, 0, 0.7])
-            body.add_geom(name=f"rival{k}", type=mujoco.mjtGeom.mjGEOM_CAPSULE, size=[0.3, 0.4, 0],
-                          rgba=[.2, .4, 1, 1])
+            color = [.25 + .5 * (k % 3 == 0), .35 + .3 * (k % 2), .9 - .5 * (k % 4 == 1), 1]
+            body.add_geom(name=f"rival{k}", type=mujoco.mjtGeom.mjGEOM_CAPSULE, size=[0.2, 0.2, 0], pos=[0, 0, .15],
+                          rgba=color)
+            body.add_geom(name=f"rival{k}_head", type=mujoco.mjtGeom.mjGEOM_SPHERE, size=[0.12, 0, 0],
+                          pos=[0, 0, .54], rgba=[.95, .95, .95, 1])
+            for side in (1, -1):
+                body.add_geom(name=f"rival{k}_leg{side}", type=mujoco.mjtGeom.mjGEOM_CAPSULE, size=[0.07, 0, 0],
+                              fromto=[0, side * .1, -.1, 0, side * .1, -.62], rgba=color)
+                body.add_geom(name=f"rival{k}_arm{side}", type=mujoco.mjtGeom.mjGEOM_CAPSULE, size=[0.05, 0, 0],
+                              fromto=[0, side * .25, .3, 0, side * .3, -.1], rgba=color)
         self.model = spec.compile()
         self.model.opt.timestep = 0.002
         if friction is not None:
@@ -258,8 +266,7 @@ class K1:
         self.act = np.array([m.actuator(f"{j}_motor").id for j in self.policy.joints])
         self.limit = m.actuator_ctrlrange[self.act, 1]
         self.pelvis = m.body("pelvis").id
-        things = [m.geom(f"cone{k}").id for k in range(len(cones))] + [m.geom(f"rival{k}").id for k in range(rivals)]
-        self.things = set(things)
+        self.things = {g for g in range(m.ngeom) if m.body(m.geom_bodyid[g]).name.startswith(("cone", "rival"))}
         self.substeps = round(self.policy.dt / m.opt.timestep)
         x, y, yaw = pose
         self.data.qpos[:7] = [x, y, 0.80, math.cos(yaw / 2), 0, 0, math.sin(yaw / 2)]
@@ -309,8 +316,13 @@ class K1:
         vx, vy = self.data.qvel[:2]
         return c * vx + s * vy, -s * vx + c * vy
 
-    def move_rival(self, k, x, y):
-        self.data.mocap_pos[k] = [x, y, 0.7]
+    def move_rival(self, k, x, y, yaw=0.0, down=False):
+        """down이면 앞으로 엎어진 자세로 둔다."""
+        c, s = math.cos(yaw / 2), math.sin(yaw / 2)
+        lean = math.sqrt(0.5) if down else 0.0
+        up = math.sqrt(1 - lean * lean)
+        self.data.mocap_pos[k] = [x, y, 0.2 if down else 0.7]
+        self.data.mocap_quat[k] = [c * up, -s * lean, c * lean, s * up]
 
     def scan(self, rng, noise=0.02, drop=0.03, rays=RAYS):
         """라이다 한 바퀴. 센서 좌표의 점(N, 3)을 돌려준다. rays로 일부만 쏠 수 있다.
