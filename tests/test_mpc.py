@@ -45,3 +45,18 @@ def test_turn_limit_shrinks_with_speed():
     pts = np.column_stack([3 * np.sin(np.linspace(0, 1.5, 30)), 3 - 3 * np.cos(np.linspace(0, 1.5, 30))])
     _, wz, _ = MPC(ROBOT).solve([0, 0, 0, 1.0, 0], pts, 1.0, 99, ())
     assert 0 < wz <= np.interp(1.0, *np.array(ROBOT["yaw_capacity"]).T) + 0.02
+
+
+def test_neighbour_does_not_push_it_over_the_track_edge():
+    """오른쪽 끝 0.05m 안을 달리는데 왼쪽 옆 로봇이 더 넓은 여유를 바란다."""
+    def lowest(sides):
+        mpc, z, low = MPC(ROBOT), np.array([0, 0, 0, .8, 0]), 0
+        for k in range(40):
+            pts = PATH + [z[0], 0]
+            vx, wz, _ = mpc.solve(z, pts, .8, 99, [(.8 * k * .15 + .3, .8, .8, 0, 1.4)], sides)
+            z = mpc._step(z, (vx, wz))
+            low = min(low, z[1])
+        return low
+    room = (np.full(40, .05), np.full(40, 3.0))
+    assert lowest(None) < -0.2
+    assert lowest(room) > -0.12

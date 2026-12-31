@@ -56,6 +56,9 @@ class MujocoSim(Sim):
         a, force = self.rng.uniform(-math.pi, math.pi), self.rng.uniform(400, 560)
         self.push = (self.now + 0.5, force * math.cos(a), force * math.sin(a))
 
+    def rival_down(self, i):
+        return False
+
     def set_mode(self, mode):
         self.k1.set_mode(mode)  # 옆으로 누워 기립을 거부하면 모드가 그대로 남는다
         self.mode = self.k1.mode
@@ -65,7 +68,8 @@ class MujocoSim(Sim):
         until, fx, fy = self.push
         k1.data.xfrc_applied[k1.pelvis, :3] = k1.rot @ [fx, fy, 0] if self.now < until else 0
         for i, rival in enumerate(self.rivals):
-            k1.move_rival(i, *self.world.to_xy(rival[0], rival[1]))
+            k1.move_rival(i, *self.world.to_xy(rival[0], rival[1]), float(self.world.heading(rival[0])),
+                          self.rival_down(i))
         cmd = (out.vx, out.vy, out.wz) if walking else (0, 0, 0)
         hit = False
         while self.body_t < self.now - 1e-9:
@@ -166,14 +170,14 @@ def radar(sim, size=300, reach=8.0):
     return np.asarray(img)
 
 
-def video(path, seed, vmax, **kw):
+def video(path, seed, vmax, make=None, seconds=150, **kw):
     """한 바퀴를 따라가며 찍는다. 같은 이름의 .json(주행 기록)과 .png(위에서 본 사진)도 남긴다."""
     import json
     import subprocess
 
     import mujoco
     with tempfile.TemporaryDirectory() as tmp:
-        sim = setup(seed, 1, tmp, vmax, **kw)
+        sim = (make or setup)(seed, 1, tmp, vmax, **kw)
         w, h = 960, 540
         sim.k1.model.vis.global_.offwidth, sim.k1.model.vis.global_.offheight = w, h
         renderer = mujoco.Renderer(sim.k1.model, h, w, max_geom=9000)
@@ -233,7 +237,7 @@ def video(path, seed, vmax, **kw):
         sim.core.start()
         top = mujoco.MjvCamera()
         top.lookat[:], top.distance, top.elevation, top.azimuth = [0, 0, 0], 27, -58, 90
-        while sim.now < 150 and sim.step().state != "SAFE_STOP" and sim.tilt < 1:
+        while sim.now < seconds and sim.step().state != "SAFE_STOP" and sim.tilt < 1:
             plan = sim.core.plan
             if len(trace) <= sim.now * 5:
                 rival = sim.world.to_xy(*sim.rivals[0][:2])

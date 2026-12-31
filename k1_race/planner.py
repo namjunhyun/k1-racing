@@ -15,6 +15,8 @@ HARD_MARGIN = 0.05   # 어떤 경우에도 침범하지 않는 여유 [m]
 STEP = 0.2           # 경로 점 간격 [m]
 LATERAL_ACCEL = 1.0  # [m/s^2]
 FOLLOW_GAP = 1.2     # 몸통 사이 목표 간격 [m]
+TIGHT_GAP = 0.6      # 추월할 틈을 기다릴 때의 몸통 사이 간격 [m]
+SWAY = 0.15          # 옆 로봇에 밀릴 때 트랙 끝 쪽으로 더 나가도 되는 폭 [m]
 PASS_MARGIN = 1.5    # 추월 후 앞서야 하는 거리 [m]
 SIDESTEP = 0.2       # 막혔을 때 옆걸음 속도 [m/s]
 SIDESTEP_MAX = 0.45  # 경사에서는 0.3 이하의 옆걸음이 제자리걸음이 된다. 이 값까지 조금씩 키운다 [m/s]
@@ -82,7 +84,9 @@ class Planner:
         for o in obstacles:
             os_, od = tr.project((o.x, o.y))
             gap = float(tr.delta(os_, s))
-            if abs(od) > max(tr.width_left, tr.width_right) + o.r or not -3.0 < gap < horizon + 1.0:
+            # 콘은 트랙 양쪽 경계에 놓인다. 경계 콘은 피할 물체가 아니라 후보 경로의 폭으로 이미 지킨다.
+            edge = (tr.width_left if od > 0 else tr.width_right) + (0.5 * o.r if o.r < 0.3 else o.r)
+            if abs(od) > edge or not -3.0 < gap < horizon + 1.0:
                 continue
             obs.append((o, gap, od))
 
@@ -109,6 +113,9 @@ class Planner:
             following = limit < cap
             cap = min(cap, limit)
 
+        # 좁은 틈은 주변 로봇보다 조금만 빠르게 지난다. 옆에 멈춘 것이 있으면 기어간다.
+        squeeze = SQUEEZE_SPEED + min((o.speed if o.speed > MOVING else 0.0 for o, gap, _ in obs
+                                       if -0.5 < gap < 3.0), default=0.0)
         targets = self._targets(sec, over, lead if overtaking else None, body)
         wanted = cap
         for clearance in (sec["clearance"], MIN_CLEARANCE):
@@ -118,19 +125,23 @@ class Planner:
                     w = np.clip(ds / blend, 0, 1)
                     lateral = d + (d_t - d) * (w * w * (3 - 2 * w))
                     pts = tr.to_xy(s_path, lateral)
-                    free = self._free_length(pts, ds, max(wanted, 0.3), obs, clearance, d, d_t, (x, y))
+                    free, block = self._free_length(pts, ds, max(wanted, 0.3), obs, clearance, d, d_t, (x, y))
                     last = d_t if self._target is None else self._target
                     cost = (3.0 * (horizon - free) + abs(d_t - sec["d_offset"]) + 0.6 * abs(d_t - last)
                             + (0.2 if blend == 1.2 else 0.0)
                             + sum(8.0 for o, gap, od in obs if o.speed <= MOVING and 0 < gap < COMMIT_GAP
                                   and (last - od) * (d_t - od) < 0))
                     if best is None or cost < best[0] - 1e-9:
-                        best = (cost, d_t, pts, free)
-            _, d_t, pts, free = best
-            cap = wanted if clearance == sec["clearance"] else min(wanted, SQUEEZE_SPEED)
+                        best = (cost, d_t, pts, free, block, lateral)
+            _, d_t, pts, free, block, lateral = best
+            cap = wanted if clearance == sec["clearance"] else min(wanted, squeeze)
             if free < horizon - 1e-6:
-                cap = min(cap, math.sqrt(2 * 0.5 * self.robot["decel"] * max(0.0, free - 0.3)))
-            if cap >= min(wanted, SQUEEZE_SPEED):
+                stop = math.sqrt(2 * 0.5 * self.robot["decel"] * max(0.0, free - 0.3))
+                pace = self._pace(block, s, body)
+                if pace > stop:  # 길을 막은 것이 앞서 달리는 로봇이면 멈추지 않고 뒤에 붙어 틈을 기다린다
+                    stop, free = pace, horizon
+                cap = min(cap, stop)
+            if cap >= min(wanted, squeeze):
                 break  # 원하는 여유로 갈 수 있다. 아니면 최소 여유로 한 번 더 찾는다.
         self._target = d_t
         if cap < 0.05:
@@ -141,7 +152,8 @@ class Planner:
                     return step
             return Plan(0.0, 0.0, "follow" if following else "blocked", pts.tolist(), d_t, s, d)
 
-        vx, wz, path = self._follow((x, y, yaw, v, self._w), pts, cap, free, horizon, obs, clearance, sec)
+        vx, wz, path = self._follow((x, y, yaw, v, self._w), pts, cap, free, horizon, obs, clearance, sec,
+                                    (tr.width_right - body + SWAY + lateral, tr.width_left - body + SWAY - lateral))
         if overtaking:
             mode = "overtake"
         elif following:
@@ -165,7 +177,7 @@ class Planner:
                  >= min(o.r + self.robot["body_radius"] + HARD_MARGIN,
                         math.hypot(o.x - here[0], o.y - here[1]) - 0.02)).all() for o, _, _ in obs)
             ahead = tr.to_xy(s + ds, np.full(len(ds), d_t))
-            if clear and self._free_length(ahead, ds, 0.3, obs, clearance, d_t, d_t, slide[-1]) >= 1.5:
+            if clear and self._free_length(ahead, ds, 0.3, obs, clearance, d_t, d_t, slide[-1])[0] >= 1.5:
                 heading = float(tr.heading(s))
                 error = (heading - yaw + math.pi) % (2 * math.pi) - math.pi
                 self._push = min(SIDESTEP_MAX, self._push + 0.005)
@@ -220,8 +232,8 @@ class Planner:
         return targets
 
     def _free_length(self, pts, ds, v, obs, clearance, d, d_t, here):
-        """장애물에 닿기 전까지 갈 수 있는 거리."""
-        free = ds[-1]
+        """장애물에 닿기 전까지 갈 수 있는 거리와 가장 먼저 막는 (장애물, 앞뒤 거리)."""
+        free, block = ds[-1], None
         t = ds / v
         body = self.robot["body_radius"]
         for o, gap, od in obs:
@@ -232,15 +244,23 @@ class Planner:
             if gap < -0.3:
                 # 뒤쪽 물체 때문에 멈추지는 않는다. 그 앞으로 끼어드는 것만 막는다.
                 if o.speed > MOVING and gap > -PASS_MARGIN and abs(d - od) >= hard > abs(d_t - od):
-                    return 0.0
+                    return 0.0, None
                 continue
             ox, oy = (o.x + o.vx * t, o.y + o.vy * t) if o.speed > MOVING else (o.x, o.y)
             hit = np.hypot(pts[:, 0] - ox, pts[:, 1] - oy) < need
-            if hit.any():
-                free = min(free, max(0.0, ds[int(hit.argmax())]))
-        return free
+            if hit.any() and ds[int(hit.argmax())] < free:
+                free, block = ds[int(hit.argmax())], (o, gap)
+        return free, block
 
-    def _follow(self, state, pts, cap, free, horizon, obs, clearance, sec):
+    def _pace(self, block, s, body):
+        """앞서 달리는 로봇에 맞춘 속도. 멈춘 것이나 옆에 있는 것이면 0."""
+        if block is None or block[0].speed <= MOVING or block[1] <= block[0].r + body:
+            return 0.0
+        o, gap = block
+        h = self.track.heading(s + gap)
+        return max(0.0, o.vx * math.cos(h) + o.vy * math.sin(h) + 0.6 * (gap - o.r - body - TIGHT_GAP))
+
+    def _follow(self, state, pts, cap, free, horizon, obs, clearance, sec, sides):
         x, y, yaw, v, _ = state
         way = math.atan2(*(pts[5] - pts[0])[::-1]) - yaw
         if abs((way + math.pi) % (2 * math.pi) - math.pi) < 1.0:
@@ -251,7 +271,7 @@ class Planner:
                     near.append((o.x, o.y, *((o.vx, o.vy) if o.speed > MOVING else (0, 0)),
                                  min(hard + max(HARD_MARGIN, clearance), math.hypot(o.x - x, o.y - y) - 0.02)))
             stop = free - 0.3 if free < horizon - 1e-6 else math.inf
-            out = self.mpc.solve(state, pts, cap, stop, near)
+            out = self.mpc.solve(state, pts, cap, stop, near, sides)
             if out:
                 return out[0], out[1], out[2][:, :2]
         # 길을 등졌거나 MPC가 풀리지 않으면 앞의 한 점을 보고 천천히 돈다.
