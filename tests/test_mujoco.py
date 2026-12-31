@@ -64,10 +64,12 @@ def test_grass_bench_ground_really_sinks_and_has_holes():
         k1 = mujoco_k1.K1((), rough=0.04, friction=0.4, seed=1)
         before = k1.model.hfield_data.copy() * k1.model.hfield_size[0, 2]
         grass(k1, soft, 0.08 if not soft else 0, 1)
-        for _ in range(60):
-            k1.step((0, 0, 0))
-        deep[soft] = max(-float(q) for q in k1.data.contact.dist[:k1.data.ncon])
+        sink = []
+        k1.on_physics = lambda: sink.append(max((-float(q) for q in k1.data.contact.dist[:k1.data.ncon]), default=0))
+        for i in range(200):
+            k1.step((min(1.0, 0.02 * i), 0, 0))
+        deep[soft] = float(np.quantile(sink, 0.9))
         if not soft:
             after = k1.model.hfield_data * k1.model.hfield_size[0, 2]
             assert np.ptp(after) > np.ptp(before) + 0.05
-    assert deep[0] < 0.005 < deep[150] < deep[50]
+    assert deep[0] < 0.005 and 0.01 < deep[150] < 0.04 < deep[50] < 0.12, deep
