@@ -51,3 +51,13 @@ def test_keeps_pace_behind_a_robot_that_blocks_the_whole_width(robot):
     late = [q["v"] for q in log[400:]]
     assert min(q["room"] for q in log) > 0.2
     assert sum(late) / len(late) > 0.5 and min(late) > 0.35
+
+
+def test_a_rival_with_a_free_road_goes_fast_on_the_straight_and_slows_in_the_bend():
+    track = demo_track()
+    pack = Pack(track, [(30, 0.0)], random.Random(0), speed=(2.0, 2.0), fall_rate=0.0)
+    v = []
+    for _ in range(3000):
+        pack.step(0.05, 0.0, 9.0, 0.0)
+        v.append(pack.v[0])
+    assert max(v[400:]) > 1.95 and min(v[400:]) < 0.8 * max(v[400:])

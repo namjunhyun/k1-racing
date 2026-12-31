@@ -214,7 +214,8 @@ class Supervisor:
         if self.state != RACE or i.mode != "Velocity":
             self.vx = 0.0
             return 0.0, 0.0, 0.0
-        target = min(max(i.vx, 0.0), self.robot["verified_vmax"])
+        back = -SIDE_LIMIT if i.vy else 0.0  # 뒤로는 옆걸음을 섞을 때만 간다
+        target = min(max(i.vx, back), self.robot["verified_vmax"])
         self.vx = min(max(target, self.vx - self.robot["decel"] * dt), self.vx + self.robot["accel"] * dt)
         limit = self.robot["wz_command_max"]
         return self.vx, min(max(i.vy, -SIDE_LIMIT), SIDE_LIMIT), min(max(i.wz, -limit), limit)

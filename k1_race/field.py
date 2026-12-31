@@ -18,11 +18,11 @@ from . import kros
 from .bench import grass
 from .core import RaceCore, load_robot
 from .mujoco_sim import MujocoSim, video
-from .pack import LANES, ROW, Pack
+from .pack import LANES, ROW, SPEED, Pack
 from .sim import DT, demo_track
 
 ROOT = Path(__file__).resolve().parent.parent
-POLICY, ROBOT = str(ROOT / "policies" / "k1_race_v1"), ROOT / "config" / "robot_trained.json"
+POLICY, ROBOT = str(ROOT / "policies" / "k1_race_grass_v1"), ROOT / "config" / "robot_trained.json"
 TOTAL = 17
 CONE_EVERY, CONE_AT = 2.0, 2.2       # 콘 간격과 중심선에서의 거리 [m]
 SHY = 0.2                            # 콘 안쪽으로 더 비워 두는 폭. 몸이 좌우로 이만큼 흔들린다 [m]
@@ -34,7 +34,7 @@ def boundary(track):
 
 
 class FieldSim(MujocoSim):
-    def __init__(self, core, seed, row, total=TOTAL, speed=(0.5, 1.0), fall_rate=0.003, cones=None,
+    def __init__(self, core, seed, row, total=TOTAL, speed=SPEED, fall_rate=0.003, cones=None,
                  **kw):
         track = core.track
         ours = track.length - 1.0
@@ -63,7 +63,7 @@ class FieldSim(MujocoSim):
         return self.pack.down[i] > 0
 
 
-def setup(seed, laps, tmp, vmax=2.0, row=None, robot=ROBOT, policy=POLICY, rough=0.04, friction=0.4, map="demo",
+def setup(seed, laps, tmp, vmax=2.5, row=None, robot=ROBOT, policy=POLICY, rough=0.04, friction=0.4, map="demo",
           soft=None, **kw):
     """map='kros'는 실제 대회 경기장이다. soft: 땅의 강성, 0이면 단단하다."""
     robot = dict(load_robot(robot), race_laps=laps, verified_vmax=vmax)
@@ -116,10 +116,10 @@ def main():
     ap.add_argument("--races", type=int, default=0)
     ap.add_argument("--first-seed", type=int, default=0)
     ap.add_argument("--laps", type=int, default=1)
-    ap.add_argument("--vmax", type=float, default=2.0)
+    ap.add_argument("--vmax", type=float, default=2.5)
     ap.add_argument("--total", type=int, default=TOTAL)
     ap.add_argument("--row", type=int, help="출발 줄(0이 맨 앞). 비우면 무작위")
-    ap.add_argument("--speed", type=float, nargs=2, default=(0.5, 1.0), help="상대의 속도 범위 [m/s]")
+    ap.add_argument("--speed", type=float, nargs=2, default=SPEED, help="상대의 속도 범위 [m/s]")
     ap.add_argument("--rough", type=float, default=0.04)
     ap.add_argument("--friction", type=float, default=0.4)
     ap.add_argument("--map", choices=("demo", "kros"), default="kros" if kros.DATA.exists() else "demo",

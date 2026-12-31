@@ -23,6 +23,7 @@ RIVAL_BRAKE = 4.0    # 앞 로봇이 넘어지거나 급히 설 때의 감속 [m
 SWAY = 0.15          # 옆 로봇에 밀릴 때 트랙 끝 쪽으로 더 나가도 되는 폭 [m]
 PASS_MARGIN = 1.5    # 추월 후 앞서야 하는 거리 [m]
 SIDESTEP = 0.2       # 막혔을 때 옆걸음 속도 [m/s]
+WIGGLE = 0.3, 24     # 옆걸음에 섞는 앞뒤 속도 [m/s]와 바꾸는 주기 [번]. 제자리에서 옆으로만 시키면 발을 안 떼는 정책이 있다
 SIDESTEP_MAX = 0.45  # 경사에서는 0.3 이하의 옆걸음이 제자리걸음이 된다. 이 값까지 조금씩 키운다 [m/s]
 MIN_CLEARANCE = 0.3  # 구간에서 정한 여유로 길이 없을 때 쓰는 최소 여유 [m]
 SQUEEZE_SPEED = 0.3  # 그때의 속도 상한 [m/s]
@@ -97,6 +98,7 @@ class Planner:
         self._passing = False
         self._slide = None  # 하고 있는 옆걸음의 목표 자리
         self._push = SIDESTEP
+        self._steps = 0
         self._w = 0.0
         self.mpc.reset()
 
@@ -223,7 +225,9 @@ class Planner:
                 side = math.copysign(self._push, d_t - d)
                 limit = 0.5 * self._yaw_w[0]
                 self._target, self._slide = d_t - float(tr._interp(s, self._line)), d_t
-                return Plan(max(0.0, -side * math.sin(error)), float(np.clip(error, -limit, limit)), "sidestep",
+                self._steps += 1
+                sway = WIGGLE[0] * (-1 if self._steps // WIGGLE[1] % 2 == 0 else 1)  # 뒤부터 디딘다
+                return Plan(sway - side * math.sin(error), float(np.clip(error, -limit, limit)), "sidestep",
                             slide.tolist(), d_t, s, d, side * math.cos(error))
         return None
 

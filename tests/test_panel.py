@@ -119,3 +119,12 @@ def test_restore_only_known_backups(rig, name):
 def test_empty_password_refused(rig):
     with pytest.raises(ValueError):
         serve(rig[0], "127.0.0.1", 0, "")
+
+
+def test_bend_sectors_can_be_saved_back(rig):
+    core, _, call = rig
+    status, parts = call("GET", "/api/bend_sectors")
+    assert status == 200 and parts
+    data = call("GET", "/api/track")[1]
+    data["speed_sectors"] = [{k: v for k, v in p.items() if k != "curve"} for p in parts]
+    assert call("PUT", "/api/track", data)[0] == 200 and len(core.track.speed_sectors) == len(parts)

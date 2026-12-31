@@ -94,6 +94,11 @@ class Handler(BaseHTTPRequestHandler):
         elif self.path == "/api/track":
             with core.lock:
                 self._send(200, core.track.to_dict() if core.track else None)
+        elif self.path == "/api/bend_sectors":
+            try:
+                self._send(200, core.bend_sectors())
+            except TrackError as exc:
+                self._send(400, {"error": str(exc)})
         elif self.path == "/api/backups":
             self._send(200, core.backups())
         else:

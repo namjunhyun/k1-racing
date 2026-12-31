@@ -8,11 +8,16 @@ import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+import numpy as np
+
 from . import cones
+from .mpc import TAU_V
 from .planner import Plan, Planner
 from .supervisor import FALLEN, GETUP, RACE, SAFE_STOP, Inputs, Supervisor
 from .track import LapCounter, Track, TrackError, build_centerline
 
+MIN_SECTOR = 3.0  # 자동으로 나눌 때 이보다 짧은 구간은 옆에 붙인다 [m]
+GAIN_TIME, GAIN_MAX = 0.7, 1.6  # 명령 대비 실제 속도의 비율을 재는 시간 [s]과 상한
 LOG_PERIOD = 0.1  # 규정 제40조는 최소 5Hz
 # 규정 제40조가 요구하는 구분: 보행, 정지, 전도, 복구, 안전정지
 STATUS_NAME = {FALLEN: "fallen", GETUP: "recovering", SAFE_STOP: "safe_stop"}
@@ -59,6 +64,7 @@ class RaceCore:
         self.track = None
         self.sensors, self.plan, self.out = Sensors(), None, None
         self._yaw_fix, self._tick_at = 0.0, None
+        self._speed_at, self._sent, self._sent_avg, self._went_avg = None, 0.0, 0.0, 0.0
         self._recording = None
         self._log = self._log_file = None
         self._log_at = -math.inf
@@ -94,7 +100,7 @@ class RaceCore:
                 self.plan = self._plan(sensors)
                 if self.supervisor.state in (RACE, FALLEN, GETUP):
                     self.laps.update(self.plan.s, now)
-                link = replace(link, vx=self.plan.vx, vy=self.plan.vy, wz=self._yaw_command(now, sensors.wz),
+                link = replace(link, vx=self._speed_command(now, sensors.v), vy=self.plan.vy, wz=self._yaw_command(now, sensors.wz),
                                finished=self.laps.laps >= self.robot["race_laps"])
             self.out = self.supervisor.step(now, link)
             self._write_log(now)
@@ -110,6 +116,17 @@ class RaceCore:
         moved = [replace(o, **dict(zip(("x", "y", "vx", "vy"), (*self.fix.pose(o.x, o.y, 0)[:2],
                                                                 *self.fix.turn(o.vx, o.vy))))) for o in q.obstacles]
         return replace(q, x=x, y=y, yaw=yaw, obstacles=moved)
+
+    def _speed_command(self, now, measured):
+        """푹신한 땅에서 보행 정책은 시킨 것보다 최대 1.4배 빠르게 나가다 넘어진다. 그 비율을 재서 명령을 줄인다."""
+        dt = min(0.2, max(0.0, now - (self._speed_at if self._speed_at is not None else now)))
+        self._speed_at = now
+        self._sent += (1 - math.exp(-dt / TAU_V)) * ((self.out.vx if self.out else 0.0) - self._sent)  # 로봇이 명령을 따라가는 지연
+        slow = 1 - math.exp(-dt / GAIN_TIME)
+        self._sent_avg += slow * (self._sent - self._sent_avg)
+        self._went_avg += slow * (measured - self._went_avg)
+        gain = self._went_avg / self._sent_avg if self._sent_avg > 0.5 else 1.0
+        return self.plan.vx / min(GAIN_MAX, max(1.0, gain))  # 느리게 나간다고 더 세게 밀지는 않는다
 
     def _yaw_command(self, now, measured):
         """K1은 회전 명령을 절반쯤만 따라온다. 실제 회전을 보며 명령을 키운다."""
@@ -141,6 +158,31 @@ class RaceCore:
     def stop(self, why="패널 정지"):
         with self.lock:
             self.supervisor.stop(why)
+
+    def bend_sectors(self):
+        """트랙을 직선과 곡선으로 나눈 속도 구간. 저장하지는 않는다. 곡선의 최고 속도는 굽은 정도의 가운데 값에 맞춘다."""
+        with self.lock:
+            if self.track is None:
+                raise TrackError("트랙이 없습니다. 먼저 트랙을 따세요")
+            tr, top = self.track, self.robot["verified_vmax"]
+            at = np.arange(0, tr.length, 0.5)
+            able = np.minimum(self.planner._bend_speed(np.abs(tr.curvature(at)) + 1e-6), top)
+            slow = tight = able < 0.85 * top
+            n = max(1, round(MIN_SECTOR / 2 / 0.5))
+            for value in (True, False):  # 짧은 직선은 곡선에, 그다음 짧은 곡선은 직선에 붙인다
+                grown = np.any([np.roll(slow == value, k) for k in range(-n, n + 1)], 0)
+                keep = np.all([np.roll(grown, k) for k in range(-n, n + 1)], 0)
+                slow = keep if value else ~keep
+            starts = [k for k in range(len(at)) if slow[k] != slow[k - 1]] or [0]
+            base = {k: v for k, v in tr.speed_sectors[0].items() if k != "start_s"}
+            out = []
+            for i, k in enumerate(starts):
+                end = starts[(i + 1) % len(starts)]
+                span = np.arange(k, end if end > k else end + len(at)) % len(at)
+                out.append({**base, "start_xy": [round(float(q), 3) for q in tr.to_xy(at[k])],
+                            "v_max": min(top, round(float(np.median(able[span][tight[span]])), 1)) if slow[k] and tight[span].any() else top,
+                            "curve": bool(slow[k])})
+            return out
 
     def set_race_mode(self, on):
         with self.lock:
