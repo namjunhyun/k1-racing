@@ -11,5 +11,6 @@ setup(
         ("share/k1_race/config", ["config/robot.json"]),
     ],
     install_requires=["setuptools"],
-    entry_points={"console_scripts": ["race = k1_race.ros_node:main"]},
+    entry_points={"console_scripts": ["race = k1_race.ros_node:main", "localizer = k1_race.localizer_node:main",
+                                      "lidar = k1_race.lidar_node:main"]},
 )
