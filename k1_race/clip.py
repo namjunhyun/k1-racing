@@ -2,6 +2,7 @@
 
   .venv/bin/python -m k1_race.clip runs/learn.mp4 공식=walk_natural 1000회=runs/policies/1000 3000회=runs/policies/3000
   옵션: --speed 1.0 --rough 0.06 --friction 0.2 --seconds 12
+  화면마다 땅을 따로 정하려면 이름=정책@높낮이,마찰,땅의 강성,구덩이 깊이   예: "구덩이 8cm=policies/k1_race_v1@0.04,0.6,0,0.08"
 """
 import argparse
 import math
@@ -12,6 +13,7 @@ import mujoco
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
+from .bench import grass
 from .mujoco_k1 import K1
 
 FONT = "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc"
@@ -26,24 +28,35 @@ def main():
     ap.add_argument("--rough", type=float, default=0.06)
     ap.add_argument("--friction", type=float, default=0.2)
     ap.add_argument("--seconds", type=float, default=12)
+    ap.add_argument("--green", action="store_true", help="바닥을 풀색으로")
+    ap.add_argument("--columns", type=int)
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()
     runs = []
     for item in args.policies:
         name, _, policy = item.partition("=")
+        policy, _, ground = policy.partition("@")
+        rough, friction, soft, hole = map(float, ground.split(",")) if ground else (args.rough, args.friction, 0, 0)
         policy = str(Path(policy).resolve()) if Path(policy).exists() else policy
-        k1 = K1((), policy=policy, rough=args.rough, friction=args.friction, seed=args.seed, pose=(-8, 0, 0))
+        k1 = K1((), policy=policy, rough=rough, friction=friction, seed=args.seed, pose=(-8, 0, 0))
+        if soft or hole:
+            grass(k1, soft, hole, args.seed)
+        if args.green:
+            floor = k1.model.geom("floor")
+            floor.matid[0], floor.rgba[:] = -1, [.33, .47, .22, 1]
         k1.policy.high[0] = max(k1.policy.high[0], args.speed)
         k1.model.vis.global_.offwidth, k1.model.vis.global_.offheight = W, H
         cam = mujoco.MjvCamera()
         cam.distance, cam.elevation, cam.azimuth = 3.6, -12, 110
         runs.append([name, k1, mujoco.Renderer(k1.model, H, W), cam, None])
+    columns = args.columns or len(runs)
+    rows = math.ceil(len(runs) / columns)
     options = mujoco.MjvOption()
     options.geomgroup[3] = 0
     big, small = ImageFont.truetype(FONT, 26, index=1), ImageFont.truetype(FONT, 18, index=1)
     args.out.parent.mkdir(parents=True, exist_ok=True)
     ff = subprocess.Popen(["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s",
-                           f"{W * len(runs)}x{H}", "-r", "25", "-i", "-", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                           f"{W * columns}x{H * rows}", "-r", "25", "-i", "-", "-c:v", "libx264", "-pix_fmt", "yuv420p",
                            "-crf", "22", str(args.out)], stdin=subprocess.PIPE)
     for i in range(round(args.seconds * 50)):
         t = i / 50
@@ -69,7 +82,8 @@ def main():
             draw.text((12, 40), state, font=small, fill=(255, 120, 110) if fell is not None else (150, 230, 170))
             tiles.append(np.asarray(image))
         if tiles:
-            ff.stdin.write(np.concatenate(tiles, 1).tobytes())
+            ff.stdin.write(np.concatenate([np.concatenate(tiles[k:k + columns], 1)
+                                           for k in range(0, len(tiles), columns)]).tobytes())
     ff.stdin.close()
     ff.wait()
     for name, k1, *_, fell in runs:

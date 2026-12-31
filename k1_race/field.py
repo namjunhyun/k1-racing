@@ -123,8 +123,12 @@ def setup(seed, laps, tmp, vmax=2.0, row=None, robot=ROBOT, policy=POLICY, rough
     track.width_right -= SHY
     track.save(path)
     row = random.Random(seed).randrange(6) if row is None else row
-    return FieldSim(RaceCore(path, robot, tmp), seed, row, policy=policy, rough=rough, friction=friction,
-                    terrain_seed=seed, **kw)
+    sim = FieldSim(RaceCore(path, robot, tmp), seed, row, policy=policy, rough=rough, friction=friction,
+                   terrain_seed=seed, **kw)
+    if kw.get("film"):  # 영상에서는 잔디밭처럼 보이게
+        floor = sim.k1.model.geom("floor")
+        floor.matid[0], floor.rgba[:] = -1, [.33, .47, .22, 1]
+    return sim
 
 
 def race(job):

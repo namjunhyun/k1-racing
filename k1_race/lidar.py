@@ -72,8 +72,8 @@ def detect(pts, sensor_xy):
         away = (middle - sensor_xy) / np.hypot(*(middle - sensor_xy))
         if size > 1.2:  # 벽이나 붙어 선 물체. 하나의 큰 원으로 막아 둔다.
             found.append((*middle, size / 2))
-        else:           # 앞면만 보이므로 중심은 평균보다 pi/4 r만큼 뒤에 있다.
-            found.append((*(middle + away * r * math.pi / 4), r))
+        else:           # 앞면만 보이므로 중심은 평균보다 pi/4 r만큼 뒤에 있다. 콘은 위로 갈수록 좁아 절반이다.
+            found.append((*(middle + away * r * math.pi / (8 if r == CONE else 4)), r))
     return found, seen
 
 

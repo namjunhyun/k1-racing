@@ -177,7 +177,7 @@ def video(path, seed, vmax, make=None, seconds=150, **kw):
 
     import mujoco
     with tempfile.TemporaryDirectory() as tmp:
-        sim = (make or setup)(seed, 1, tmp, vmax, **kw)
+        sim = (make or setup)(seed, 1, tmp, vmax, film=True, **kw)
         w, h = 960, 540
         sim.k1.model.vis.global_.offwidth, sim.k1.model.vis.global_.offheight = w, h
         renderer = mujoco.Renderer(sim.k1.model, h, w, max_geom=9000)
