@@ -106,7 +106,8 @@ def test_waits_then_walks_then_stops(rig):
     assert not wait(lambda: k1.walked > 0, 0.5)  # 시작 명령 전에는 안 움직인다
     node.core.start()
     assert wait(lambda: k1.walked > 2.0, 10)
-    assert abs(node.core.plan.d) < 0.3
+    plan = node.core.plan
+    assert abs(plan.d - node.core.track._interp(plan.s, node.core.planner._line)) < 0.3  # 레이스 라인 위에 있다
     node.core.stop()
     assert wait(lambda: k1.cmd.linear.x == 0.0 and node.core.supervisor.state == "SAFE_STOP", 1)
 

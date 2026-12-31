@@ -7,8 +7,10 @@ import math
 from dataclasses import dataclass, field
 
 import numpy as np
+from scipy.optimize import lsq_linear
 
 from .mpc import MPC
+from .track import Track
 
 MOVING = 0.15        # 이보다 빠르면 움직이는 로봇으로 본다 [m/s]
 HARD_MARGIN = 0.05   # 어떤 경우에도 침범하지 않는 여유 [m]
@@ -23,6 +25,28 @@ SIDESTEP_MAX = 0.45  # 경사에서는 0.3 이하의 옆걸음이 제자리걸�
 MIN_CLEARANCE = 0.3  # 구간에서 정한 여유로 길이 없을 때 쓰는 최소 여유 [m]
 SQUEEZE_SPEED = 0.3  # 그때의 속도 상한 [m/s]
 COMMIT_GAP = 4.0     # 이보다 가까운 정지 장애물 앞에서는 피하는 쪽을 바꾸지 않는다 [m]
+LINE_MAX = 0.6       # 레이스 라인이 가운데에서 벗어나는 최대 폭 [m]
+LINE_EDGE = 0.4      # 레이스 라인에서 몸통과 트랙 끝 사이에 남기는 폭 [m]
+
+
+def racing_line(track, body):
+    """덜 꺾이는 길(최소 곡률). 가운데 선의 각 점에서 옆으로 옮길 거리와 그 길의 곡률."""
+    room = min(LINE_MAX, min(track.width_left, track.width_right) - body - LINE_EDGE)
+    p, n = track.points, len(track.points)
+    if room <= 0.05:
+        return np.zeros(n), track.curvature(track._s[:-1])
+    yaw = track.heading(track._s[:-1])
+    out = np.column_stack([-np.sin(yaw), np.cos(yaw)])
+    # 옆으로 옮길 거리는 1.5m 간격 점에서만 정하고 사이는 매끄럽게 잇는다. 점마다 정하면 끝에 닿는 곳이 꺾인다.
+    m = max(6, round(track.length / 1.5))
+    u = np.abs((np.arange(n)[:, None] / n * m - np.arange(m) + m / 2) % m - m / 2)
+    mix = np.where(u < 1, 2 / 3 - u**2 + u**3 / 2, np.maximum(0, 2 - u) ** 3 / 6)  # 3차 B-스플라인
+
+    def bend(a):
+        return np.roll(a, -1, 0) - 2 * a + np.roll(a, 1, 0)
+    q = mix @ lsq_linear(np.vstack([bend(out[:, k:k + 1] * mix) for k in (0, 1)]), -bend(p).T.ravel(), (-room, room)).x
+    line = Track.new(p + q[:, None] * out)
+    return q, line.curvature(line._s[:-1])
 
 
 @dataclass
@@ -56,6 +80,13 @@ class Planner:
         self.track, self.robot = track, robot
         self._yaw_v, self._yaw_w = np.array(robot["yaw_capacity"], float).T
         self.mpc = MPC(robot)
+        # 굽은 곳이 속도를 줄일 때만 레이스 라인을 쓴다. 느리게 달릴 때는 가운데가 안전하다.
+        bend = track.curvature(track._s[:-1])
+        line = np.zeros(len(bend))
+        fast = min(robot["verified_vmax"], max(sec["v_max"] for sec in track.speed_sectors))
+        if self._bend_speed(np.abs(bend).max() + 1e-6) < fast:
+            line, bend = racing_line(track, robot["body_radius"])
+        self._line, self._bend = np.append(line, line[0]), np.append(bend, bend[0])
         self.reset()
 
     def reset(self):
@@ -79,6 +110,11 @@ class Planner:
         ds = np.arange(0.0, horizon + STEP / 2, STEP)
         s_path = s + ds
         cap = self._speed_cap(s, s_path, ds, sec)
+        # 후보는 모두 레이스 라인과 나란하다. 옆 위치 d_t는 로봇이 있는 곳(s)에서 잰 값이다.
+        line = tr._interp(s_path, self._line)
+        lo, hi = min(0.0, body - tr.width_right), max(0.0, tr.width_left - body)
+        base = float(np.clip(sec["d_offset"] + line[0], lo, hi))
+        last = None if self._target is None else self._target + line[0]
 
         obs = []
         for o in obstacles:
@@ -116,21 +152,21 @@ class Planner:
         # 좁은 틈은 주변 로봇보다 조금만 빠르게 지난다. 옆에 멈춘 것이 있으면 기어간다.
         squeeze = SQUEEZE_SPEED + min((o.speed if o.speed > MOVING else 0.0 for o, gap, _ in obs
                                        if -0.5 < gap < 3.0), default=0.0)
-        targets = self._targets(sec, over, lead if overtaking else None, body)
+        targets = self._targets(base, over, lead if overtaking else None, body)
         wanted = cap
         for clearance in (sec["clearance"], MIN_CLEARANCE):
             best = None
             for d_t in targets:
                 for blend in (max(2.0, 2.0 * v), 1.2):
                     w = np.clip(ds / blend, 0, 1)
-                    lateral = d + (d_t - d) * (w * w * (3 - 2 * w))
+                    lateral = d + (np.clip(d_t + line - line[0], lo, hi) - d) * (w * w * (3 - 2 * w))
                     pts = tr.to_xy(s_path, lateral)
                     free, block = self._free_length(pts, ds, max(wanted, 0.3), obs, clearance, d, d_t, (x, y))
-                    last = d_t if self._target is None else self._target
-                    cost = (3.0 * (horizon - free) + abs(d_t - sec["d_offset"]) + 0.6 * abs(d_t - last)
+                    held = d_t if last is None else last
+                    cost = (3.0 * (horizon - free) + abs(d_t - base) + 0.6 * abs(d_t - held)
                             + (0.2 if blend == 1.2 else 0.0)
                             + sum(8.0 for o, gap, od in obs if o.speed <= MOVING and 0 < gap < COMMIT_GAP
-                                  and (last - od) * (d_t - od) < 0))
+                                  and (held - od) * (d_t - od) < 0))
                     if best is None or cost < best[0] - 1e-9:
                         best = (cost, d_t, pts, free, block, lateral)
             _, d_t, pts, free, block, lateral = best
@@ -143,7 +179,7 @@ class Planner:
                 cap = min(cap, stop)
             if cap >= min(wanted, squeeze):
                 break  # 원하는 여유로 갈 수 있다. 아니면 최소 여유로 한 번 더 찾는다.
-        self._target = d_t
+        self._target = d_t - line[0]
         if cap < 0.05:
             self.mpc.reset()
             if not following and v < 0.1:
@@ -159,7 +195,7 @@ class Planner:
         elif following:
             mode = "follow"
         else:
-            mode = "avoid" if abs(d_t - sec["d_offset"]) > 0.1 else "track"
+            mode = "avoid" if abs(d_t - base) > 0.1 else "track"
         return Plan(vx, wz, mode, path.tolist(), d_t, s, d, guide=pts.tolist())
 
     def _sidestep(self, s, d, yaw, targets, obs):
@@ -183,7 +219,7 @@ class Planner:
                 self._push = min(SIDESTEP_MAX, self._push + 0.005)
                 side = math.copysign(self._push, d_t - d)
                 limit = 0.5 * self._yaw_w[0]
-                self._target = self._slide = d_t
+                self._target, self._slide = d_t - float(tr._interp(s, self._line)), d_t
                 return Plan(max(0.0, -side * math.sin(error)), float(np.clip(error, -limit, limit)), "sidestep",
                             slide.tolist(), d_t, s, d, side * math.cos(error))
         return None
@@ -191,12 +227,14 @@ class Planner:
     def _speed_cap(self, s, s_path, ds, sec):
         """이 구간의 상한. 앞의 느린 구간과 굽은 길은 미리 감속한다."""
         tr = self.track
-        kappa = np.abs(tr.curvature(s_path)) + 1e-6
-        limit = np.minimum(np.sqrt(LATERAL_ACCEL / kappa), self._turn_speed(kappa / 0.7))
-        limit = np.minimum(limit, [tr.speed_sector(q)["v_max"] for q in s_path])
+        kappa = np.abs(tr._interp(s_path, self._bend)) + 1e-6
+        limit = np.minimum(self._bend_speed(kappa), [tr.speed_sector(q)["v_max"] for q in s_path])
         # 경계는 두 점 사이에 있을 수 있으므로 한 칸 앞당겨 줄인다.
         limit = np.sqrt(limit**2 + 2 * 0.5 * self.robot["decel"] * np.maximum(0, ds - STEP))
         return min(float(limit.min()), sec["v_max"], self.robot["verified_vmax"])
+
+    def _bend_speed(self, kappa):
+        return np.minimum(np.sqrt(LATERAL_ACCEL / kappa), self._turn_speed(kappa / 0.7))
 
     def _turn_speed(self, kappa):
         """이 곡률을 돌 수 있는 가장 빠른 속도. K1은 빠를수록 덜 돈다."""
@@ -217,12 +255,11 @@ class Planner:
         reach = np.arange(0.0, min(need, self.track.length), 1.0)
         return self._passing or all(self.track.overtake_sector(s + q)["allow"] for q in reach)
 
-    def _targets(self, sec, over, lead, body):
+    def _targets(self, base, over, lead, body):
         tr = self.track
         lo, hi = -(tr.width_right - body), tr.width_left - body
         if lo > hi:
             return [0.0]
-        base = float(np.clip(sec["d_offset"], lo, hi))
         targets = np.unique(np.append(np.arange(lo, hi + 1e-9, 0.15), [base, hi]))
         if lead is not None and over["side"] != "auto":
             side = 1 if over["side"] == "left" else -1
