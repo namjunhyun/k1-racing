@@ -7,27 +7,25 @@
 상대의 속도, 넘어지는 빈도, 출발 배치, 트랙 모양과 콘 간격은 모두 가정이다.
 """
 import argparse
-import math
 import os
 import random
 import tempfile
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 
-import numpy as np
 
+from . import kros
+from .bench import grass
 from .core import RaceCore, load_robot
 from .mujoco_sim import MujocoSim, video
+from .pack import LANES, ROW, Pack
 from .sim import DT, demo_track
 
 ROOT = Path(__file__).resolve().parent.parent
 POLICY, ROBOT = str(ROOT / "policies" / "k1_race_v1"), ROOT / "config" / "robot_trained.json"
 TOTAL = 17
-LANES, ROW = (0.0, 1.2, -1.2), 1.5   # 출발 격자의 줄 위치와 앞뒤 간격 [m]
 CONE_EVERY, CONE_AT = 2.0, 2.2       # 콘 간격과 중심선에서의 거리 [m]
 SHY = 0.2                            # 콘 안쪽으로 더 비워 두는 폭. 몸이 좌우로 이만큼 흔들린다 [m]
-WIDE, LONG = 0.75, 1.2               # 상대끼리 지키는 옆, 앞뒤 간격 [m]
-DOWN_FOR = 12.0                      # 넘어진 상대가 누워 있는 시간 [s]
 
 
 def boundary(track):
@@ -35,65 +33,15 @@ def boundary(track):
     return [(k * track.length / n, side * CONE_AT, 0.2) for k in range(n) for side in (1, -1)]
 
 
-class Pack:
-    """상대 로봇들. 앞이 막히면 줄이고, 옆이 비면 옮겨서 지나간다."""
-
-    def __init__(self, track, grid, rng, speed=(0.5, 1.0), fall_rate=0.003):
-        self.track, self.rng, self.fall_rate = track, rng, fall_rate
-        n = len(grid)
-        self.s, self.d = np.array(grid, float).reshape(n, 2).T.copy()
-        self.v, self.lane = np.zeros(n), self.d.copy()
-        self.want = np.array([rng.uniform(*speed) for _ in range(n)])
-        self.delay = np.array([rng.uniform(0, 1) for _ in range(n)])
-        self.down = np.zeros(n)  # 일어날 때까지 남은 시간
-        self.falls = 0
-
-    def step(self, dt, our_s, our_d, our_v):
-        """our_*: 우리 로봇. 상대는 우리도 똑같이 피한다."""
-        self.delay -= dt
-        self.down = np.maximum(0, self.down - dt)
-        s, d = np.append(self.s, our_s), np.append(self.d, our_d)
-        v = np.append(self.v, our_v)
-        for i in self.rng.sample(range(len(self.s)), len(self.s)):
-            if self.down[i] > 0 or self.delay[i] > 0:
-                self.v[i] = v[i] = 0
-                continue
-            if self.rng.random() < self.fall_rate * dt:
-                self.down[i], self.v[i], v[i] = DOWN_FOR, 0, 0
-                # 발은 제자리에 있고 몸이 넘어간다. 걷다 넘어지면 대개 앞쪽이다.
-                self.s[i] += 0.6 if self.rng.random() < 0.75 else -0.6
-                s[i] = self.s[i]
-                self.falls += 1
-                continue
-            gap = self.track.delta(s, s[i])
-            gap[i] = np.inf
-            side = np.abs(d - d[i])
-            ahead = (gap > 0) & (side < WIDE)
-            limit = np.where(ahead, np.maximum(0, v + 0.8 * (gap - LONG)), np.inf).min()
-            if limit < self.want[i] - 0.05:  # 막혔다. 앞이 가장 멀리 빈 줄로 옮긴다.
-                def room(q):
-                    block = (gap > -LONG) & (np.abs(d - q) < WIDE)
-                    return gap[block].min() if block.any() else 9.0
-                best = max(np.arange(-1.5, 1.51, 0.3), key=lambda q: min(room(q), 5) - 0.3 * abs(q - d[i]))
-                if room(best) > room(d[i]) + 0.3:
-                    self.lane[i] = best
-            to = d[i] + np.clip(self.lane[i] - d[i], -0.3 * dt, 0.3 * dt)
-            if not ((np.abs(gap) < LONG) & (np.abs(d - to) < WIDE) & (np.abs(d - to) < side)).any():
-                self.d[i] = d[i] = to
-            self.v[i] += np.clip(min(self.want[i], limit) - self.v[i], -1.5 * dt, 0.5 * dt)
-            v[i] = self.v[i]
-            self.s[i] += self.v[i] * dt
-            s[i] = self.s[i]
-
-
 class FieldSim(MujocoSim):
-    def __init__(self, core, seed, row, total=TOTAL, speed=(0.5, 1.0), fall_rate=0.003, **kw):
+    def __init__(self, core, seed, row, total=TOTAL, speed=(0.5, 1.0), fall_rate=0.003, cones=None,
+                 **kw):
         track = core.track
         ours = track.length - 1.0
         slots = [(ours + (row - k // 3) * ROW, LANES[k % 3]) for k in range(total)]
         slots.remove((ours, 0.0))
         self.pack = Pack(track, slots, random.Random(seed + 1000), speed, fall_rate)
-        super().__init__(core, seed, boundary(track), [[s, d, 0.0] for s, d in slots], **kw)
+        super().__init__(core, seed, cones or boundary(track), [[s, d, 0.0] for s, d in slots], **kw)
         self.progress, self._last = ours, ours
         self.worst = self.place
 
@@ -115,16 +63,28 @@ class FieldSim(MujocoSim):
         return self.pack.down[i] > 0
 
 
-def setup(seed, laps, tmp, vmax=2.0, row=None, robot=ROBOT, policy=POLICY, rough=0.04, friction=0.4, **kw):
+def setup(seed, laps, tmp, vmax=2.0, row=None, robot=ROBOT, policy=POLICY, rough=0.04, friction=0.4, map="demo",
+          soft=None, **kw):
+    """map='kros'는 실제 대회 경기장이다. soft: 땅의 강성, 0이면 단단하다."""
     robot = dict(load_robot(robot), race_laps=laps, verified_vmax=vmax)
     path = Path(tmp) / "track.json"
-    track = demo_track(vmax)
+    real = map == "kros"
+    track = (kros.track if real else demo_track)(vmax)
+    if real:
+        kw.update(cones=kros.cones(track), area=kros.AREA)
     track.width_left -= SHY
     track.width_right -= SHY
     track.save(path)
     row = random.Random(seed).randrange(6) if row is None else row
-    return FieldSim(RaceCore(path, robot, tmp), seed, row, policy=policy, rough=rough, friction=friction,
-                    terrain_seed=seed, **kw)
+    sim = FieldSim(RaceCore(path, robot, tmp), seed, row, policy=policy, rough=rough, friction=friction,
+                   terrain_seed=seed, **kw)
+    soft = (kros.SOFT if real else 0) if soft is None else soft
+    if soft:
+        grass(sim.k1, soft, 0, seed)
+    if kw.get("film"):  # 영상에서는 잔디밭처럼 보이게
+        floor = sim.k1.model.geom("floor")
+        floor.matid[0], floor.rgba[:] = -1, [.33, .47, .22, 1]
+    return sim
 
 
 def race(job):
@@ -162,10 +122,12 @@ def main():
     ap.add_argument("--speed", type=float, nargs=2, default=(0.5, 1.0), help="상대의 속도 범위 [m/s]")
     ap.add_argument("--rough", type=float, default=0.04)
     ap.add_argument("--friction", type=float, default=0.4)
+    ap.add_argument("--map", choices=("demo", "kros"), default="demo", help="kros: 실제 대회 경기장")
+    ap.add_argument("--soft", type=float, help="땅의 강성. 작을수록 푹 꺼진다. 0이면 단단하다")
     ap.add_argument("--video")
     ap.add_argument("--seconds", type=float, default=150, help="영상 길이")
     args = ap.parse_args()
-    kw = {k: getattr(args, k) for k in ("total", "row", "speed", "rough", "friction")}
+    kw = {k: getattr(args, k) for k in ("total", "row", "speed", "rough", "friction", "map", "soft")}
     if args.races:
         jobs = [(args.first_seed + k, args.laps, args.vmax, kw) for k in range(args.races)]
         with ProcessPoolExecutor(max(1, (os.cpu_count() or 4) - 3)) as pool:

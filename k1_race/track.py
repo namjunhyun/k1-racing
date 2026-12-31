@@ -76,8 +76,9 @@ def build_centerline(points, smooth_m=1.0):
 
 
 class Track:
-    def __init__(self, centerline, width_left, width_right, speed_sectors, overtake_sectors, origin=None):
+    def __init__(self, centerline, width_left, width_right, speed_sectors, overtake_sectors, origin=None, cones=()):
         self.points = centerline
+        self.cones = [list(map(float, c)) for c in cones]  # 위치를 바로잡는 데 쓰는 콘 지도
         self.width_left, self.width_right = width_left, width_right
         self.origin = origin or {"lat": 0.0, "lon": 0.0, "alt": 0.0}
         self._seg = np.roll(centerline, -1, axis=0) - centerline
@@ -193,7 +194,12 @@ class Track:
                 "start_xy": xy, "allow": row["allow"], "side": row["side"],
                 "min_advantage": _number(row.get("min_advantage"), f"{name}.min_advantage", *ADVANTAGE[1:]),
             })
-        track = cls(pts, left, right, speed, overtake, origin)
+        cones = data.get("cones", [])
+        if not isinstance(cones, list) or len(cones) > 2000 or \
+                any(not isinstance(c, list) or len(c) != 2 for c in cones):
+            raise TrackError("cones: [x, y] 목록이 필요합니다")
+        cones = [[_number(v, "cones") for v in c] for c in cones]
+        track = cls(pts, left, right, speed, overtake, origin, cones)
         if track.length < 5.0:
             raise TrackError("centerline: 한 바퀴가 5m보다 짧습니다")
         for sec in track.speed_sectors + track.overtake_sectors:
@@ -209,6 +215,7 @@ class Track:
             "version": 1, "origin": self.origin, "centerline": self.points.round(4).tolist(),
             "width_left": self.width_left, "width_right": self.width_right,
             "speed_sectors": clean(self.speed_sectors), "overtake_sectors": clean(self.overtake_sectors),
+            "cones": [[round(v, 3) for v in c] for c in self.cones],
         }
 
     @classmethod
@@ -227,7 +234,7 @@ class Track:
             good = [sec for sec in sectors if abs(fresh.project(sec["start_xy"])[1]) <= MAX_SECTOR_SHIFT]
             dropped += [sec for sec in sectors if sec not in good]
             kept.append(good or default)
-        return Track(fresh.points, self.width_left, self.width_right, *kept, self.origin), dropped
+        return Track(fresh.points, self.width_left, self.width_right, *kept, self.origin, self.cones), dropped
 
     @classmethod
     def load(cls, path, verified_vmax):

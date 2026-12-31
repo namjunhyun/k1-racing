@@ -3,6 +3,8 @@
 정책 입력 구성과 보행 박자는 ai_sapiens_sim2real(observations.cpp, gait_clock.cpp)을 그대로 따른다.
 준비: scripts/fetch_k1.sh, pip install mujoco onnxruntime
 """
+import colorsys
+import functools
 import math
 from collections import deque
 from pathlib import Path
@@ -221,14 +223,48 @@ READY_KP = np.array([100, 100, 100, 150, 40, 40] * 2 + [200] + [40] * 10, float)
 READY_KD = np.array([2, 2, 2, 4, 2, 2] * 2 + [5] + [10] * 10, float)
 
 
+RIVAL = 4  # 상대 몸통(충돌 형상)의 모둠. 라이다에는 보이고 영상에는 겉모양만 나온다
+
+
+@functools.lru_cache(1)
+def gait():
+    """공식 보행으로 1m/s 걷는 K1의 부품 자세. 첫 줄은 선 자세, 나머지는 한 걸음 주기. (위치, 방향, 한 주기의 거리)"""
+    k1 = K1((), payload=0)
+    m, d = k1.model, k1.data
+    ids = [b for b in range(1, m.nbody) if m.body_geomnum[b] and m.body(b).name != "world"]
+    rows, joints, x = [], [], []
+
+    def shot():
+        half = -k1.yaw / 2
+        back = np.array([math.cos(half), 0, 0, math.sin(half)])
+        rot = np.zeros(9)
+        mujoco.mju_quat2Mat(rot, back)
+        q = np.zeros((len(ids), 4))
+        for row, b in zip(q, ids):
+            mujoco.mju_mulQuat(row, back, d.xquat[b])
+        rows.append(((d.xpos[ids] - [*d.qpos[:2], 0]) @ rot.reshape(3, 3).T, q))
+        joints.append(d.qpos[k1.qadr].copy())
+        x.append(float(d.qpos[0]))
+    shot()
+    for i in range(400):
+        k1.step((min(1.0, 0.02 * i), 0, 0))
+        if i >= 250:
+            shot()
+    joints = np.array(joints[1:])
+    n = 25 + int(np.argmin([np.abs(joints[:60] - joints[j:60 + j]).mean() for j in range(25, 80)]))
+    return (np.array([r[0] for r in rows[:n + 1]]), np.array([r[1] for r in rows[:n + 1]]), x[1 + n] - x[1])
+
+
 class K1:
     """K1 한 대와 콘, 움직이는 상대가 있는 세계."""
 
     def __init__(self, cones=(), rivals=0, policy="walk_natural", payload=PAYLOAD_KG, friction=None, pose=(0, 0, 0),
-                 rough=0.0, seed=0, payload_pos=PAYLOAD_POS, venue=None):
+                 rough=0.0, seed=0, payload_pos=PAYLOAD_POS, venue=None, film=False,
+                 area=(60.0, 40.0)):
+        """film: 영상을 찍을 때만 켠다. 상대의 겉모양까지 넣어 느려진다."""
         spec = mujoco.MjSpec.from_file(str(ASSETS / MODEL))
         if rough:
-            bumps(spec, rough, seed)
+            bumps(spec, rough, seed, area)
         ground = venue(spec) if venue else None
         if payload:
             r = 0.05
@@ -239,20 +275,35 @@ class K1:
                          density=0, rgba=[.1, .1, .1, 1], group=2)
         for k, (x, y, r) in enumerate(cones):
             body = spec.worldbody.add_body(name=f"cone{k}", pos=[x, y, ground.height(x, y) if ground else 0])
-            body.add_geom(name=f"cone{k}", type=mujoco.mjtGeom.mjGEOM_CYLINDER, size=[r, 0.35, 0], pos=[0, 0, 0.35],
-                          rgba=[1, .4, 0, 1])
-        for k in range(rivals):
-            body = spec.worldbody.add_body(name=f"rival{k}", mocap=True, pos=[0, 0, 0.7])
-            color = [.25 + .5 * (k % 3 == 0), .35 + .3 * (k % 2), .9 - .5 * (k % 4 == 1), 1]
-            body.add_geom(name=f"rival{k}", type=mujoco.mjtGeom.mjGEOM_CAPSULE, size=[0.2, 0.2, 0], pos=[0, 0, .15],
-                          rgba=color)
-            body.add_geom(name=f"rival{k}_head", type=mujoco.mjtGeom.mjGEOM_SPHERE, size=[0.12, 0, 0],
-                          pos=[0, 0, .54], rgba=[.95, .95, .95, 1])
-            for side in (1, -1):
-                body.add_geom(name=f"rival{k}_leg{side}", type=mujoco.mjtGeom.mjGEOM_CAPSULE, size=[0.07, 0, 0],
-                              fromto=[0, side * .1, -.1, 0, side * .1, -.62], rgba=color)
-                body.add_geom(name=f"rival{k}_arm{side}", type=mujoco.mjtGeom.mjGEOM_CAPSULE, size=[0.05, 0, 0],
-                              fromto=[0, side * .25, .3, 0, side * .3, -.1], rgba=color)
+            if not k:  # 밑이 넓고 위가 뾰족한 0.7m 러버콘
+                a = np.arange(16) * math.pi / 8
+                ring = r * np.column_stack([np.cos(a), np.sin(a), 0 * a])
+                spec.add_mesh(name="cone", uservert=np.vstack(
+                    [ring, ring + [0, 0, .04], ring * .15 + [0, 0, .7]]).ravel())
+                for name, z in (("low", .30), ("high", .42)):
+                    spec.add_mesh(name=f"band_{name}", uservert=np.vstack(
+                        [ring * (1.03 - .85 * (h - .04) / .66) + [0, 0, h] for h in (z, z + .08)]).ravel())
+            body.add_geom(name=f"cone{k}", type=mujoco.mjtGeom.mjGEOM_MESH, meshname="cone", rgba=[1, .32, .05, 1])
+            for name in ("low", "high") if film else ():
+                body.add_geom(type=mujoco.mjtGeom.mjGEOM_MESH, meshname=f"band_{name}", group=2, contype=0, conaffinity=0,
+                              rgba=[1, 1, 1, 1])
+        links = [b for b in spec.body("pelvis").find_all("body") if b.geoms and b.name != "payload"] if rivals else []
+        links = [spec.body("pelvis"), *links] if rivals else []
+        self.links = len(links)
+        shapes = [[(g.meshname, g.pos.copy(), g.quat.copy(), g.type, g.size.copy(), g.contype > 0, g.material)
+                   for g in b.geoms if g.contype or film] for b in links]
+        for k in range(rivals):  # 상대도 K1이다. 걸음은 기록한 것을 돌린다.
+            for link, parts in zip(links, shapes):
+                body = spec.worldbody.add_body(name=f"rival{k}_{link.name}", mocap=True)
+                for mesh, pos, quat, kind, size, solid, material in parts:
+                    g = body.add_geom(type=kind, pos=pos, quat=quat, size=size, contype=int(solid), conaffinity=int(solid),
+                                      group=RIVAL if solid else 2)
+                    if mesh:
+                        g.meshname = mesh
+                    if not solid:
+                        g.material = material
+                        if link.name == "torso_link" and material == "mat_01":  # 우리와 구분하는 가슴판 색
+                            g.rgba = [*colorsys.hsv_to_rgb(k * 0.618 % 1, 0.75, 0.85), 1]
         self.model = spec.compile()
         self.model.opt.timestep = 0.002
         if friction is not None:
@@ -280,6 +331,7 @@ class K1:
             near = np.linspace(-0.3, 0.3, 7)
             self.data.qpos[2] += ground.height(*np.meshgrid(x + near, y + near)).max()
         mujoco.mj_forward(m, self.data)
+        self._rival_at = {}
         self.touched = False
         self.on_physics = None
         self.mode, self.mode_t = "Velocity", 0.0
@@ -318,11 +370,27 @@ class K1:
 
     def move_rival(self, k, x, y, yaw=0.0, down=False):
         """down이면 앞으로 엎어진 자세로 둔다."""
-        c, s = math.cos(yaw / 2), math.sin(yaw / 2)
-        lean = math.sqrt(0.5) if down else 0.0
-        up = math.sqrt(1 - lean * lean)
-        self.data.mocap_pos[k] = [x, y, 0.2 if down else 0.7]
-        self.data.mocap_quat[k] = [c * up, -s * lean, c * lean, s * up]
+        pos, quat, stride = gait()
+        was = self._rival_at.get(k, (x, y, 0.0))
+        moved = math.hypot(x - was[0], y - was[1])
+        phase = was[2] + (moved if moved < 0.5 else 0.0)  # 나아간 만큼만 발을 옮긴다
+        self._rival_at[k] = (x, y, phase)
+        i = 0 if moved < 1e-4 else 1 + int(phase / stride * (len(pos) - 1)) % (len(pos) - 1)
+        p, q = pos[i], quat[i]
+        turn = np.array([math.cos(yaw / 2), 0, 0, math.sin(yaw / 2)])
+        base = np.array([x, y, 0.0])
+        if down:
+            p, base[2] = p - [0, 0, 0.7], 0.2
+            tip = np.zeros(4)
+            mujoco.mju_mulQuat(tip, turn, np.array([math.sqrt(.5), 0, math.sqrt(.5), 0]))
+            turn = tip
+        rot = np.zeros(9)
+        mujoco.mju_quat2Mat(rot, turn)
+        at = slice(k * self.links, (k + 1) * self.links)
+        self.data.mocap_pos[at] = p @ rot.reshape(3, 3).T + base
+        w, v = turn[0], turn[1:]
+        self.data.mocap_quat[at] = np.column_stack([w * q[:, 0] - q[:, 1:] @ v,
+                                                    w * q[:, 1:] + q[:, :1] * v + np.cross(v, q[:, 1:])])
 
     def scan(self, rng, noise=0.02, drop=0.03, rays=RAYS):
         """라이다 한 바퀴. 센서 좌표의 점(N, 3)을 돌려준다. rays로 일부만 쏠 수 있다.
@@ -334,7 +402,7 @@ class K1:
         rot = d.body("payload").xmat.reshape(3, 3)
         hit, dist = np.zeros(n, np.int32), np.zeros(n)
         mujoco.mj_multiRay(self.model, d, d.body("payload").xpos, (rays @ rot.T).ravel(),
-                           np.array([1, 0, 0, 0, 0, 0], np.uint8), True, -1, hit, dist, None, n, 30.0)
+                           np.array([q in (0, RIVAL) for q in range(6)], np.uint8), True, -1, hit, dist, None, n, 30.0)
         ok = (hit >= 0) & (rng.random(n) > drop)
         self.scan_hit = ok
         return rays[ok] * (dist[ok] + rng.normal(0, noise, ok.sum()))[:, None]

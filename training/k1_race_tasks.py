@@ -5,7 +5,9 @@
 관측 순서와 크기, 걸음 박자가 배포본과 똑같고, 배운 정책은 배포본의 sim2real.yaml에 그대로 끼울 수 있다.
 정책은 땅을 보지 못하고 몸의 감각만 쓴다. K1에 올라가는 관측이 그것뿐이다.
 
-ponytail: 땅은 단단하다. 발이 빠지고 다져지는 눈은 흉내 내지 못하므로 실제 눈에서 따로 시험한다.
+K1-Race-Grass-v0은 앞서 배운 정책에서 이어 배운다. 거의 평평하지만 숨은 구덩이가 있고, 발이 꺼지는 풀밭이다.
+
+ponytail: 꺼지는 땅은 스프링과 감쇠기다. 밟으면 다져져 자국이 남는 눈은 흉내 내지 못하므로 실제 눈에서 따로 시험한다.
 """
 import math
 import sys
@@ -13,14 +15,18 @@ from pathlib import Path
 
 import gymnasium as gym
 import isaaclab.terrains as terrain
+import numpy as np
 import torch
+import warp as wp
 import yaml
 from isaaclab.envs import ManagerBasedRLEnv
-from isaaclab.managers import CurriculumTermCfg, ManagerTermBase, ObservationTermCfg, RewardTermCfg, SceneEntityCfg, TerminationTermCfg
+from isaaclab.managers import CurriculumTermCfg, EventTermCfg, ManagerTermBase, ObservationTermCfg, RewardTermCfg, SceneEntityCfg, TerminationTermCfg
 from isaaclab.terrains import TerrainGeneratorCfg
+from isaaclab.terrains.height_field.utils import height_field_to_mesh
 from isaaclab.utils import configclass
 from isaaclab_rl.rsl_rl import RslRlMLPModelCfg, RslRlPpoAlgorithmCfg
 from isaaclab_tasks.core.velocity.velocity_env_cfg import MySceneCfg, RoughPhysicsCfg
+from newton._src.solvers.mujoco.constants import SOLREF_MODE_RAW
 from rsl_rl.algorithms import PPO
 from rsl_rl.models import MLPModel
 
@@ -238,6 +244,111 @@ class K1RaceGroundEnvCfg(K1Rev3FlatEnvCfg):
         self.curriculum.top_speed = CurriculumTermCfg(func=raise_top_speed, params={"limit": 2.5})
 
 
+@height_field_to_mesh
+def hidden_holes(difficulty, cfg):
+    """잔 요철이 있는 평지에 드문드문 파인 구덩이. 폭 20~60cm, 어려울수록 깊고 많다."""
+    n, m = int(cfg.size[0] / cfg.horizontal_scale), int(cfg.size[1] / cfg.horizontal_scale)
+    z = np.random.uniform(-cfg.noise, cfg.noise, (n, m))
+    x, y = np.meshgrid(np.arange(n), np.arange(m), indexing="ij")
+    for _ in range(int(cfg.size[0] * cfg.size[1] * (0.3 + 0.7 * difficulty))):
+        r = np.random.uniform(0.1, 0.3) / cfg.horizontal_scale
+        edge = np.random.uniform(0.3, 2.0)  # 가장자리 폭 [칸]. 급한 것과 완만한 것을 섞는다
+        depth = np.random.uniform(0.3, 1.0) * (cfg.depth[0] + difficulty * (cfg.depth[1] - cfg.depth[0]))
+        away = np.hypot(x - np.random.uniform(0, n), y - np.random.uniform(0, m))
+        z = np.minimum(z, z - depth * np.clip((r - away) / edge + 1, 0, 1))
+    z = np.rint(z / cfg.vertical_scale).astype(np.int16)
+    mid = z[n // 2 - 5:n // 2 + 5, m // 2 - 5:m // 2 + 5].max() * cfg.vertical_scale
+    return z, np.array([cfg.size[0] / 2, cfg.size[1] / 2, mid])
+
+
+@configclass
+class HiddenHolesCfg(terrain.HfTerrainBaseCfg):
+    function = hidden_holes
+    noise: float = 0.01
+    depth: tuple[float, float] = (0.03, 0.12)
+
+
+GRASS = GROUND.replace(sub_terrains={
+    "flat": terrain.MeshPlaneTerrainCfg(proportion=0.15),
+    "lawn": GROUND.sub_terrains["bumps_small"].replace(proportion=0.3, noise_range=(-0.025, 0.025)),
+    "holes": HiddenHolesCfg(proportion=0.35, border_width=0.25),
+    "rough": GROUND.sub_terrains["bumps_big"].replace(proportion=0.1, noise_range=(-0.06, 0.06)),
+    "slope": GROUND.sub_terrains["slope"].replace(proportion=0.05),
+    "waves": GROUND.sub_terrains["waves"].replace(proportion=0.05),
+})
+
+
+class SoftGround(ManagerTermBase):
+    """발밑 땅의 단단함을 로봇마다, 발마다 다르게 하고 걷는 중에도 바꾼다.
+
+    발 모양의 solref에 (-강성, -감쇠)를 직접 넣는다. 단위는 가속도 기준[1/s^2, 1/s]이고, 음수인 쪽이 땅의 값보다 앞선다.
+    꺼지는 깊이는 training/check_soft.py로 잰다. 디딘 발을 바꾸면 땅이 솟구치므로 든 발만 바꾼다.
+    """
+
+    HARD = 2770.0  # MuJoCo 기본 접촉(시간 상수 0.02초, 감쇠비 1)과 같은 단단함
+
+    def __init__(self, cfg, env):
+        super().__init__(cfg, env)
+        self.contact, self.solref = env.scene["contact_forces"], None
+
+    def _find(self):
+        """물리 엔진은 이 항목이 만들어진 뒤에 켜지므로 처음 쓸 때 찾는다."""
+        manager = self._env.sim.physics_manager
+        model, solver = manager.get_model(), manager._solver
+        owner, shapes = model.shape_body.numpy(), solver.mjc_geom_to_newton_shape.numpy()
+        names = [model.body_label[owner[q]] if q >= 0 and owner[q] >= 0 else "" for q in shapes[0]]
+        feet = [f"{side}_ankle_roll_link" for side in ("left", "right")]
+        self.geoms = [[g for g, name in enumerate(names) if name.endswith(foot)] for foot in feet]
+        assert all(self.geoms), names
+        self.solref = wp.to_torch(solver.mjw_model.geom_solref)
+        assert self.solref.shape[0] == self.num_envs
+        # 엔진은 마찰 등이 바뀔 때마다 원본에서 접촉 설정을 다시 쓴다. 원본도 직접 지정(RAW)으로 바꾸고 같이 고친다.
+        self.shapes = torch.tensor(shapes, device=self.device, dtype=torch.long)
+        self.source = wp.to_torch(model.mujoco.solref)
+        mode = wp.to_torch(model.mujoco.solref_mode)
+        for g in sum(self.geoms, []):
+            self.source[self.shapes[:, g]] = self.solref[:, g]
+            mode[self.shapes[:, g]] = SOLREF_MODE_RAW
+        self.feet = [self.contact.body_names.index(b) for b in feet]
+
+    def set(self, env_ids, foot, stiffness, ratio):
+        """ratio: 감쇠비. 클수록 튀지 않고 천천히 꺼진다."""
+        if self.solref is None:
+            self._find()
+        for g in self.geoms[foot]:
+            self.solref[env_ids, g] = self.source[self.shapes[env_ids, g]] = torch.stack(
+                (-stiffness, -2 * ratio * stiffness.sqrt()), 1)
+
+    def __call__(self, env, env_ids, softest, share, ratio):
+        if self.solref is None:
+            self._find()
+        level = env.scene.terrain.terrain_levels[env_ids] / (env.scene.terrain.max_terrain_level - 1)
+        air = self.contact.data.net_forces_w.torch[env_ids][:, self.feet].norm(dim=2) < 1.0
+        n = len(env_ids)
+        for foot in (0, 1):
+            # 로봇의 share만큼은 꺼지는 땅에서 산다. 나머지는 늘 단단하다.
+            soft = env_ids % 100 < share * 100
+            u = torch.rand(n, device=self.device) * (0.4 + 0.6 * level) * soft
+            k = self.HARD * (softest / self.HARD) ** u
+            z = 1 + (torch.rand(n, device=self.device) * (ratio[1] - ratio[0]) + ratio[0] - 1) * soft
+            ids = air[:, foot]
+            self.set(env_ids[ids], foot, k[ids], z[ids])
+
+
+@configclass
+class K1RaceGrassEnvCfg(K1RaceGroundEnvCfg):
+    """거의 평평하지만 발이 푹 꺼지는 풀밭과 눈."""
+
+    def __post_init__(self):
+        super().__post_init__()
+        self.scene.terrain.terrain_generator = GRASS
+        self.events.soft_ground = EventTermCfg(
+            func=SoftGround, mode="interval", interval_range_s=(0.3, 2.0),
+            params={"softest": 35.0, "share": 0.6, "ratio": (0.7, 2.0)})
+        self.commands.base_velocity.ranges.lin_vel_x = (-0.5, 2.0)
+        self.curriculum.top_speed.params["limit"] = 3.0
+
+
 @configclass
 class K1RaceGroundPPOCfg(K1Rev3FlatPPORunnerCfg):
     experiment_name = "k1_race_ground"
@@ -264,6 +375,11 @@ class RaceEnv(ManagerBasedRLEnv):
 gym.register(
     id="K1-Race-Ground-v0", entry_point="k1_race_tasks:RaceEnv", disable_env_checker=True,
     kwargs={"env_cfg_entry_point": K1RaceGroundEnvCfg, "rsl_rl_cfg_entry_point": K1RaceGroundPPOCfg},
+)
+
+gym.register(
+    id="K1-Race-Grass-v0", entry_point="k1_race_tasks:RaceEnv", disable_env_checker=True,
+    kwargs={"env_cfg_entry_point": K1RaceGrassEnvCfg, "rsl_rl_cfg_entry_point": K1RaceGroundPPOCfg},
 )
 
 

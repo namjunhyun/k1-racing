@@ -3,7 +3,7 @@ import math
 import pytest
 
 from helpers import drive, progress
-from k1_race.planner import Obstacle, Planner
+from k1_race.planner import LINE_MAX, Obstacle, Planner, racing_line
 from k1_race.track import Track
 
 
@@ -11,16 +11,31 @@ def allow_passing(track, side="auto"):
     track.overtake_sectors[0].update(allow=True, side=side)
 
 
-def test_follows_center_line(track, robot):
+def off_line(track, robot, r):
+    return abs(r["d"] - float(track._interp(r["s"], Planner(track, robot)._line)))
+
+
+def test_follows_the_racing_line(track, robot):
     log = drive(track, robot, seconds=60)
-    assert max(abs(r["d"]) for r in log) < 0.2
+    assert max(off_line(track, robot, r) for r in log[200::20]) < 0.2
+    assert max(abs(r["d"]) for r in log) < LINE_MAX + 0.25
     assert progress(track, log) > 55
     assert {r["mode"] for r in log} == {"track"}
 
 
 def test_recovers_from_offset_start(track, robot):
     log = drive(track, robot, seconds=15, d0=1.2)
-    assert abs(log[-1]["d"]) < 0.15
+    assert off_line(track, robot, log[-1]) < 0.15
+
+
+def test_racing_line_only_where_bends_slow_us(track, robot):
+    from k1_race.track import build_centerline
+    q, bend = racing_line(track, robot["body_radius"])
+    assert 0.3 < abs(q).max() <= LINE_MAX + 1e-6
+    assert len(q) == len(bend) == len(track.points)
+    a = [i * math.pi / 60 for i in range(120)]
+    wide = Track.new(build_centerline([(40 * math.cos(t), 40 * math.sin(t)) for t in a]), 2.0, 2.0)
+    assert not Planner(wide, robot)._line.any()
 
 
 @pytest.mark.parametrize("d", [-0.4, 0.0, 0.4])
@@ -170,3 +185,16 @@ def test_tight_cone_is_passed_slowly_not_blocked(track, robot):
         assert q.vx > 0.05, q.mode  # 선 자리에서 MPC의 첫 명령은 가속 한계 0.5 x 0.15초까지다
         gap = min(math.hypot(a - cone.x, b - cone.y) for a, b in q.path) - cone.r - robot["body_radius"]
         assert gap > 0.2
+
+
+def test_can_stop_when_the_robot_ahead_falls(track, robot):
+    """앞 로봇이 달리다 그 자리에 넘어져도 닿기 전에 선다."""
+    robot = dict(robot, verified_vmax=2.0, decel=2.0)
+    track.speed_sectors[0]["v_max"] = 2.0
+    bot = [3.0, 0.0, 1.5]
+    planner = Planner(track, robot)
+    first = drive(track, robot, bots=[bot], seconds=12, planner=planner)[-1]
+    assert first["v"] > 1.0
+    gap = float(track.delta(first["bots"][0], first["s"]))
+    a, lag = robot["decel"], 0.45
+    assert gap - 0.7 + 1.5**2 / 8 > first["v"] * lag + first["v"] ** 2 / (2 * a)
