@@ -237,7 +237,8 @@ def video(path, seed, vmax, make=None, seconds=150, **kw):
         sim.step()
         sim.core.start()
         top = mujoco.MjvCamera()
-        top.lookat[:], top.distance, top.elevation, top.azimuth = [*np.mean(around, 0), 0], 1.1 * max(24, *np.ptp(around, 0)), -58, 90
+        top.lookat[:], top.distance, top.elevation, top.azimuth = [*np.mean(around, 0), 0], 1.1 * max(24, *np.ptp(around, 0)), -58, \
+            90 if np.ptp(around, 0)[0] >= np.ptp(around, 0)[1] else 0  # 긴 쪽을 가로로
         while sim.now < seconds and sim.step().state != "SAFE_STOP" and sim.tilt < 1:
             plan = sim.core.plan
             if len(trace) <= sim.now * 5:

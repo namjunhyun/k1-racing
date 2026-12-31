@@ -2,11 +2,11 @@
 
 KRoC 2027 Humanoid Autonomous Robot Racing 참가용 저장소입니다. 플랫폼은 ROBOTIS AI Sapiens K1이고, 목표는 우승입니다.
 
-![MuJoCo에서 K1 17대가 함께 달리는 장면](docs/media/field.gif)
+![실제 경기장에서 K1 17대가 함께 달리는 장면](docs/media/kros.gif)
 
-MuJoCo 3D 시뮬레이션입니다(3배속). 실물 K1 영상이 아닙니다. 가슴이 흰 로봇이 우리 K1이고 색이 있는 16대가 상대입니다. 빨간 점은 라이다가 물체로 찾은 점, 초록 점은 MPC가 예측한 궤적, 오른쪽 위는 라이다로 본 화면입니다.
+실제 대회 경기장을 1:1 크기로 옮긴 MuJoCo 3D 시뮬레이션입니다(6배속, 접촉 없이 달린 110초). 실물 K1 영상이 아닙니다. 가슴이 흰 로봇이 우리 K1이고 색이 있는 16대가 상대입니다. 빨간 점은 라이다가 물체로 찾은 점, 초록 점은 MPC가 예측한 궤적, 오른쪽 위는 라이다로 본 화면입니다.
 
-- [원본 속도 영상](docs/media/field.mp4)
+- [원본 속도 영상](docs/media/kros.mp4)
 - 콘과 상대는 로봇에 단 라이다(VLP-32C) 점구름에서 찾고, 회피 경로는 격자 계획기와 MPC가 만듭니다. **자기 위치는 아직 정답에 잡음을 더해 넣어 줍니다.**
 - 접촉과 전도 없이 완주(매번 다른 배치): 1.0m/s 10랩 12/12, 1.5m/s 1랩 5/5, 높낮이 6cm 요철 1랩 5/5.
 - [설계 문서와 로드맵](docs/superpowers/specs/2026-12-29-k1-racing-design.md)
@@ -35,7 +35,9 @@ python3 -m venv --system-site-packages .venv
 
 ## 로봇 17대와 함께 달리기
 
-![위에서 본 17대 경주](docs/media/field.png)
+![시험용 타원 트랙 경주](docs/media/field.gif)
+
+아래 표는 시험용 타원 트랙에서 잰 값입니다.
 
 상대 16대도 공식 K1 모형입니다. 걸음은 기록한 보행을 이동 거리에 맞춰 돌립니다. [영상](docs/media/field.mp4)은 접촉 없이 달린 45초입니다.
 
@@ -74,12 +76,25 @@ python3 -m venv --system-site-packages .venv
 
 ## 실제 경기장에서 17대
 
+![위에서 본 실제 경기장](docs/media/kros_top.png)
+
 주최 측 지오펜스 좌표로 만든 경기장입니다. 좌표는 이 레포에 없고, 팀원은 `~/k1_race_data/kros`에 파일 세 개를 넣어 씁니다(`k1_race/kros.py`).
 
 ```bash
 .venv/bin/python -m k1_race.field --map kros --races 12
 .venv/bin/python -m k1_race.field --map kros --video runs/kros.mp4 --seconds 45
 ```
+
+좌표 파일이 있으면 실제 경기장이 기본 맵입니다(`--map demo`는 시험용 타원). 크기는 1:1입니다. 시뮬레이터 안에서 재면 콘은 원본 경계선에서 최대 1cm, 레이스 라인은 평균 1.2cm, 최대 3.9cm 차이입니다.
+
+같은 경기장을 Isaac Lab(Newton 물리)에도 만들었습니다. 여기서는 17대가 모두 관절 물리와 보행 정책으로 걷고 서로 부딪힙니다. 라이다와 MPC 시험은 MuJoCo에서 합니다.
+
+```bash
+scripts/kros_isaac.sh                                     # 창으로 보기
+scripts/kros_isaac.sh --video runs/isaac.mp4 --seconds 40
+```
+
+RTX 5060 Ti에서 실제 시간의 약 0.2배로 돕니다. 처음 돌린 40초 주행 한 번에서 17대 중 16대가 버텼고 선두는 62m를 갔습니다. 넘어진 로봇 바로 뒤의 4대는 멈춰 섰습니다.
 
 - 약간 푹신한 잔디(걸을 때 2~3cm 꺼짐, 높낮이 4cm, 마찰 0.4)와 경계선 위 2m 간격 콘은 가정입니다.
 - 1랩 12경기, 우리 최고 2.0m/s, 상대 0.5~1.0m/s: `k1_race_v1`은 완주 11, 접촉이 있던 경기 1, 전도 0, 평균 2.3등. `k1_race_grass_v1`은 완주 7, 평균 7.6등입니다.
@@ -122,6 +137,10 @@ scripts/sim_slam.sh runs/map1                     # K1이 한 바퀴 돌고 FAST
 - [spark-fast-lio](https://github.com/MIT-SPARK/spark-fast-lio)를 빌드한 작업 공간이 필요합니다(`LIO_WS`로 지정).
 
 [주행과 맵 영상](docs/media/venue_slam.mp4), [맵 그림](docs/media/venue_map.jpg), [학습 일지](docs/training_log.md)
+
+## 하드웨어 장착
+
+머리를 떼고 라이다를 목 위에 다는 방법, GPS와 안테나 자리, 브래킷은 [hardware/README.md](hardware/README.md)에 있습니다.
 
 ## 실제 K1에서 실행
 

@@ -5,7 +5,7 @@
 
 MuJoCo 경주(k1_race/field.py)와 달리 17대가 모두 관절 물리와 보행 정책으로 걷고, 서로 실제로 부딪힌다.
 길 고르기는 k1_race/pack.py의 규칙이다. 라이다, 추월 계획기, MPC는 여기에 없다. 그 시험은 MuJoCo에서 한다.
-넘어진 로봇은 일어나지 않는다.
+넘어진 로봇은 일어나지 않고, 바로 뒤에서 막힌 로봇은 멈춰 선다(옆걸음으로 비키게 하면 서로 부딪혀 더 넘어졌다).
 """
 import argparse
 import math
@@ -30,7 +30,7 @@ parser.add_argument("--soft", type=float, help="땅의 강성. 0이면 단단하
 parser.add_argument("--friction", type=float, default=0.4)
 parser.add_argument("--policy", default=str(ROOT / "policies/k1_race_v1"))
 parser.add_argument("--seed", type=int, default=0)
-parser.add_argument("--follow", type=int, default=3, help="카메라가 따라갈 로봇")
+parser.add_argument("--follow", type=int, default=4, help="카메라가 따라갈 로봇")
 args = parser.parse_args()
 if args.video:
     os.environ.pop("DISPLAY", None)  # 창 없이 그린다. 화면 도구를 부르기 전에 지워야 한다
@@ -127,8 +127,8 @@ def paint(sim):
     model = sim.visualizers[0].backend.model
     color = wp.to_torch(model.shape_color)
     for i, name in enumerate(model.shape_label):
-        if "ground" in name.lower() or "terrain" in name.lower():
-            color[i] = torch.tensor([0.10, 0.26, 0.05], device=color.device)
+        if name == "shape_0":  # 잔디밭
+            color[i] = torch.tensor([0.15, 0.32, 0.07], device=color.device)
         elif "/cones/" in name:
             color[i] = torch.tensor([1.0, 0.22, 0.02], device=color.device)
 

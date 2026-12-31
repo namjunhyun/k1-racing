@@ -122,7 +122,8 @@ def main():
     ap.add_argument("--speed", type=float, nargs=2, default=(0.5, 1.0), help="상대의 속도 범위 [m/s]")
     ap.add_argument("--rough", type=float, default=0.04)
     ap.add_argument("--friction", type=float, default=0.4)
-    ap.add_argument("--map", choices=("demo", "kros"), default="demo", help="kros: 실제 대회 경기장")
+    ap.add_argument("--map", choices=("demo", "kros"), default="kros" if kros.DATA.exists() else "demo",
+                    help="kros: 실제 대회 경기장(좌표 파일이 있으면 기본). demo: 시험용 타원")
     ap.add_argument("--soft", type=float, help="땅의 강성. 작을수록 푹 꺼진다. 0이면 단단하다")
     ap.add_argument("--video")
     ap.add_argument("--seconds", type=float, default=150, help="영상 길이")
