@@ -55,7 +55,7 @@ def grass(k1, soft, hole, seed):
 
 
 def walk(job):
-    """12초 걷는다. 앞 2초는 출발이므로 속도에서 뺀다. (버텼는가, 평균 전진 속도, 모터 한계를 넘은 시간 비율)"""
+    """12초 걷는다. 앞 2초는 출발이므로 속도에서 뺀다. (끝까지 걸었는가, 평균 전진 속도, 모터 한계를 넘은 시간 비율)"""
     policy, (rough, friction, speed, *ground), seed = job
     rng = np.random.default_rng(seed)
     k1 = K1((), policy=policy, rough=rough, friction=friction, seed=seed,
@@ -73,23 +73,25 @@ def walk(job):
             return False, 0.0, float(np.mean(over))
         if i > 100:
             speeds.append(k1.velocity[0])
-    return True, float(np.mean(speeds)), float(np.mean(over))
+    # 넘어지지 않으려고 서 버리는 정책도 실패다.
+    return np.mean(speeds) > 0.6 * speed, float(np.mean(speeds)), float(np.mean(over))
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("policies", nargs="+")
     ap.add_argument("--seeds", type=int, default=10)
+    ap.add_argument("--first-seed", type=int, default=0)
     ap.add_argument("--workers", type=int, default=8)
     ap.add_argument("--grass", action="store_true")
     ap.add_argument("--case", nargs="+", help="이 이름이 들어간 조건만")
     args = ap.parse_args()
     cases = {k: v for k, v in (GRASS if args.grass else CASES).items() if not args.case or any(c in k for c in args.case)}
     names = [str(Path(p).resolve()) if Path(p).exists() else p for p in args.policies]
-    jobs = [(p, case, s) for case in cases.values() for p in names for s in range(args.seeds)]
+    jobs = [(p, case, s) for case in cases.values() for p in names for s in range(args.first_seed, args.first_seed + args.seeds)]
     with ProcessPoolExecutor(args.workers) as pool:
         got = np.array(list(pool.map(walk, jobs, chunksize=2))).reshape(len(cases), len(names), args.seeds, 3)
-    print("조건 | " + " | ".join(Path(p).name for p in names) + "   (버틴 횟수, 버텼을 때 평균 속도, 모터 한계 넘은 시간)")
+    print("조건 | " + " | ".join(Path(p).name for p in names) + "   (끝까지 걸은 횟수, 그때 평균 속도, 모터 한계 넘은 시간)")
     for name, row in zip(cases, got):
         cells = []
         for runs in row:
