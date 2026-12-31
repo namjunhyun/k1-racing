@@ -35,7 +35,9 @@ python3 -m venv --system-site-packages .venv
 
 ## 로봇 17대와 함께 달리기
 
-![17대 경주](docs/media/field.png)
+![17대 경주](docs/media/field.gif)
+
+2배속입니다. 오른쪽 위는 라이다가 찾은 콘(주황)과 로봇(파랑), 초록은 MPC가 고른 길입니다. [원본 영상](docs/media/field.mp4), [사진](docs/media/field.png)
 
 ```bash
 .venv/bin/python -m k1_race.field --races 12
@@ -95,7 +97,7 @@ K1_PANEL_PASSWORD='정한 비밀번호' ros2 run k1_race race --ros-args \
 
 ## 달리기 정책
 
-![공식 정책과 비교](docs/media/policy_compare.png)
+![공식 정책과 비교](docs/media/policy_compare.gif)
 
 공식 보행 정책에서 이어 배운 `policies/k1_race_v1`은 시뮬에서 요철과 미끄럼을 견디며 2.5m/s로 걷습니다. 보상, 벌점, 험지, 비교 결과는 [보행 정책 문서](docs/walking_policy.md)에 정리했습니다. 실물에서는 아직 시험하지 않았습니다.
 
