@@ -80,7 +80,7 @@ input:invalid{border-color:var(--stop);background:#fff0f0}
     <div>
       <label for="pos" id="poslabel">위치</label>
       <input type="range" id="pos" min="0" max="1" step="0.1" value="0">
-      <div class="row" style="margin:8px 0 14px"><button class="main" id="add">지점 추가</button></div>
+      <div class="row" style="margin:8px 0 14px"><button class="main" id="add">지점 추가</button><button id="bend">직선·곡선 자동 나누기</button></div>
       <div class="row"><button class="go" id="save">저장</button><button id="revert">저장된 값으로</button></div>
       <div style="margin-top:16px"><label for="old">이전 설정</label>
         <div class="row"><select id="old" style="flex:1;min-width:0"></select><button id="restore">되돌리기</button></div></div>
@@ -195,7 +195,7 @@ function touch() { dirty = true; buttons(); }
 function buttons() {
   const off = !st, run = st && ["RACE","FALLEN","GETUP"].includes(st.state), lock = locked(), rec = st && st.recording !== null;
   $("start").disabled = off || run || rec || !["READY","SAFE_STOP"].includes(st.state); $("reset").disabled = off || run; $("race").disabled = off || run;
-  $("rec").disabled = lock || run; $("add").disabled = $("save").disabled = lock || !track; $("revert").disabled = !dirty;
+  $("rec").disabled = lock || run; $("add").disabled = $("bend").disabled = $("save").disabled = lock || !track; $("revert").disabled = !dirty;
   $("restore").disabled = lock || run || !$("old").value; $("wl").disabled = $("wr").disabled = lock || !track;
   $("dirty").textContent = dirty ? "저장하지 않은 변경이 있습니다" : "";
 }
@@ -242,6 +242,8 @@ $("map").onclick = e => { if (!track) return; const p = new DOMPoint(e.clientX, 
 $("pos").oninput = () => { if (!track) return; pick = +$("pos").value; draw(); };
 $("add").onclick = () => { const list = sectors(); if (list.some(q => Math.abs(q.s - pick) < .5)) return note("다른 지점과 0.5m 넘게 떨어뜨리세요", true);
   const from = [...list].reverse().find(q => q.s <= pick) || list[list.length-1]; track[kind].push({...from.sec, start_xy: at(pick).slice(0, 2)}); touch(); show(); };
+$("bend").onclick = () => act(async () => { track.speed_sectors = (await api("GET", "/api/bend_sectors")).map(({curve, ...sec}) => sec); touch(); tab("speed_sectors"); },
+  "직선과 곡선으로 나눴습니다. 속도를 확인하고 저장하세요");
 for (const [id, key] of [["wl","width_left"],["wr","width_right"]]) $(id).onchange = () => { track[key] = +$(id).value; touch(); show(); };
 $("save").onclick = async () => { const bad = document.querySelector("#params input:invalid, #wl:invalid, #wr:invalid"); if (bad) { bad.focus(); return note(`${bad.getAttribute("aria-label") || "트랙 폭"}: ${bad.validationMessage}`, true); }
   if (await act(() => api("PUT", "/api/track", track), "저장했습니다")) { dirty = false; loadedHash = null; } };

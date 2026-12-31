@@ -106,6 +106,18 @@ def test_robot_walking_past_a_fallen_one_does_not_erase_it():
     assert sorted(o.r for o in out) == [ROBOT, FALLEN]
 
 
+def test_robot_that_got_up_and_left_leaves_no_ghost():
+    """넘어졌던 로봇이 떠난 뒤에도 자리를 비우지 않아 빈 길 앞에서 멈춰 섰다."""
+    tracker = Tracker()
+    for k in range(10):
+        tracker.update(k * .1, [(1.5, 0, ROBOT)], (0, 0))
+    for k in range(10, 40):
+        tracker.update(k * .1, [], (0, 0))
+    for k in range(40, 90):
+        out = tracker.update(k * .1, [(2.3 + .1 * (k - 40), 0, ROBOT)], (0, 0))
+    assert [o.r for o in out] == [ROBOT]
+
+
 def test_robot_seen_falling_stops_where_it_fell():
     tracker = Tracker()
     for k in range(15):

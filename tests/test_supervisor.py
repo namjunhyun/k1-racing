@@ -82,6 +82,11 @@ def test_limits_speed_and_acceleration(rig, robot):
     assert (out.vx, out.wz) == (robot["verified_vmax"], -1.8)
 
 
+def test_goes_backwards_only_while_sidestepping(racing):
+    assert racing.run(3, replace(OK, vx=-1.0, vy=0.0)).vx == 0
+    assert racing.run(1, replace(OK, vx=-1.0, vy=0.2)).vx == pytest.approx(-0.3)
+
+
 def test_short_tilt_is_not_a_fall(racing):
     assert racing.run(0.1, replace(OK, tilt=1.2)).state == "RACE"
 

@@ -22,6 +22,8 @@ FALLEN = 0.6        # 넘어진 로봇의 반지름 [m]
 LOW = 0.5           # 콘(0.7m)보다 낮고 이보다 낮은 덩어리는 누운 로봇이다 [m]
 LOW_BLIND = 2.6     # 넘어진 로봇은 이보다 가까우면 광선이 위로 지나가 안 보인다 [m]
 BLIND = 1.8         # 이보다 가까운 콘은 광선이 위로 지나가 안 보일 수 있다 [m]
+STOOD_UP = 1.0      # 누운 자리에서 이 안에 새로 나타난 로봇은 일어난 그 로봇이다 [m]
+REMEMBER = 15.0     # 가까워서 안 보이는 누운 로봇을 기억하는 시간 [s]
 FORGET = 1.0        # 보여야 하는데 안 보이면 지우는 시간 [s]
 CONFIRM = 3         # 이만큼 본 것만 내보낸다
 
@@ -137,6 +139,11 @@ class Tracker:
         for j in left:
             x, y, r = found[j]
             moving = 1.0 if r == ROBOT else 1e-4
+            if r == ROBOT:  # 누운 자리에서 새 로봇이 나타났으면 그 로봇이 일어난 것이다. 걸어서 지나간 로봇은 이미 추적 중이다.
+                down = [k for k in self.tracks if k["r"] == FALLEN and math.dist(k["at"], (x, y)) < STOOD_UP]
+                if down:
+                    gone = min(down, key=lambda k: math.dist(k["at"], (x, y)))
+                    self.tracks = [k for k in self.tracks if k is not gone]
             self.tracks.append({"x": np.array([x, y, 0.0, 0.0]), "P": np.diag([.01, .01, moving, moving]),
                                 "r": r, "hits": 1, "seen": t, "at": (x, y), "way": None})
         for k in self.tracks:
@@ -180,7 +187,7 @@ class Tracker:
         if k["r"] == ROBOT:
             return FORGET
         if math.dist(k["x"][:2], sensor_xy) < (LOW_BLIND if k["r"] > ROBOT else BLIND):
-            return 60.0
+            return REMEMBER if k["r"] > ROBOT else 60.0
         return 5.0 if self._hidden(k, sensor_xy) else FORGET
 
     def obstacles(self):

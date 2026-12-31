@@ -124,3 +124,15 @@ def test_record_track_while_walking(core, track):
         sim.step()
     core.record_finish()
     assert core.track.length == pytest.approx(track.length, rel=0.03)
+
+
+def test_speed_command_shrinks_when_the_ground_makes_it_run_faster(core):
+    """푹신한 땅에서 시킨 것보다 1.3배 빠르게 나가면 명령을 그만큼 줄인다. 느리다고 더 밀지는 않는다."""
+    from types import SimpleNamespace as Fake
+    for ratio, wanted in ((1.3, 2.0 / 1.3), (0.7, 2.0)):
+        core._speed_at, core._sent, core._sent_avg, core._went_avg = None, 0.0, 0.0, 0.0
+        core.plan, out = Fake(vx=2.0), 1.5
+        for k in range(200):
+            core.out = Fake(vx=out)
+            out = core._speed_command(0.05 * k, ratio * core._sent)
+        assert abs(out - wanted) < 0.1
