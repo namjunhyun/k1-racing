@@ -8,6 +8,7 @@ import time
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 
+from . import cones
 from .planner import Plan, Planner
 from .supervisor import FALLEN, GETUP, RACE, SAFE_STOP, Inputs, Supervisor
 from .track import LapCounter, Track, TrackError, build_centerline
@@ -67,13 +68,13 @@ class RaceCore:
     def _use(self, track):
         self.track = track
         self.planner = Planner(track, self.robot)
+        self.fix = cones.PoseFix(track.cones)
         self.laps = LapCounter(track.length)
         self.hash = hashlib.sha256(json.dumps(track.to_dict(), sort_keys=True).encode()).hexdigest()[:12]
 
     # --- 주기 실행 ---
     def tick(self, now, sensors):
         with self.lock:
-            self.sensors = sensors
             pose_ok = sensors.link.odom_age < 0.5 and all(
                 math.isfinite(q) for q in (sensors.x, sensors.y, sensors.yaw, sensors.v))
             link = sensors.link
@@ -81,6 +82,10 @@ class RaceCore:
                 last = self._recording[-1] if self._recording else None
                 if last is None or math.dist(last, (sensors.x, sensors.y)) > 0.1:
                     self._recording.append((sensors.x, sensors.y))
+                self._cone_map.add(sensors.obstacles)
+            elif self.track is not None and pose_ok:
+                sensors = self._corrected(sensors)
+            self.sensors = sensors
             if self.track is None or not pose_ok:
                 # 트랙이 없거나 위치를 모르면 달릴 수 없다.
                 self.plan = None
@@ -94,6 +99,17 @@ class RaceCore:
             self.out = self.supervisor.step(now, link)
             self._write_log(now)
             return self.out
+
+    def _corrected(self, q):
+        """콘 지도에 맞춰 위치와 장애물을 같이 옮긴다. 지도가 없으면 그대로다."""
+        if not self.track.cones or not all(math.isfinite(v) for o in q.obstacles for v in (o.x, o.y, o.vx, o.vy)):
+            return q
+        if q.obstacle_age < 0.05:
+            self.fix.update(q.obstacles)
+        x, y, yaw = self.fix.pose(q.x, q.y, q.yaw)
+        moved = [replace(o, **dict(zip(("x", "y", "vx", "vy"), (*self.fix.pose(o.x, o.y, 0)[:2],
+                                                                *self.fix.turn(o.vx, o.vy))))) for o in q.obstacles]
+        return replace(q, x=x, y=y, yaw=yaw, obstacles=moved)
 
     def _yaw_command(self, now, measured):
         """K1은 회전 명령을 절반쯤만 따라온다. 실제 회전을 보며 명령을 키운다."""
@@ -157,7 +173,7 @@ class RaceCore:
         with self.lock:
             self._editable()
             self._need_still("트랙 기록은")
-            self._recording = []
+            self._recording, self._cone_map = [], cones.ConeMap()
 
     def record_cancel(self):
         with self.lock:
@@ -168,8 +184,21 @@ class RaceCore:
             self._editable()
             if self._recording is None:
                 raise TrackError("기록 중이 아닙니다")
-            line = build_centerline(self._recording)
+            found = self._cone_map.cones().tolist()
+            try:
+                line, left, right = cones.center(self._recording, found)
+                if min(left, right) < 0.3:
+                    raise TrackError("콘 사이가 너무 좁습니다")
+                self.line_from = f"콘 {len(found)}개"
+            except TrackError as why:  # 콘이 모자라면 걸은 길을 그대로 쓴다
+                line, left, right, found = build_centerline(self._recording), None, None, []
+                self.line_from = f"걸은 길 ({why})"
             track, dropped = self.track.with_centerline(line) if self.track else (Track.new(line), [])
+            track.cones = found
+            if left:
+                track.width_left, track.width_right = left, right
+                for sec in track.speed_sectors:  # 트랙이 좁아졌으면 치우침도 그 안으로 들인다
+                    sec["d_offset"] = min(left, max(-right, sec["d_offset"]))
             track.save(self.path)
             self._use(track)
             self._recording = None

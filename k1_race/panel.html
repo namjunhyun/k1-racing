@@ -232,7 +232,7 @@ $("start").onclick = () => { if (confirm("로봇이 걷기 시작합니다. 주�
 $("reset").onclick = () => command("reset", "랩을 초기화했습니다");
 $("race").onclick = () => { if (!st.race_mode && dirty) return note("저장하지 않은 변경이 있습니다. 먼저 저장하세요", true); command(st.race_mode ? "race_off" : "race_on"); };
 $("rec").onclick = async () => { const rec = st.recording !== null;
-  if (rec) { if (await act(() => api("POST", "/api/record", {action:"finish"}), r => r.dropped ? `저장했습니다. 새 경로에서 먼 구간 ${r.dropped}개는 지웠으니 다시 지정하세요` : "새 트랙을 저장했습니다")) { dirty = false; loadedHash = null; } }
+  if (rec) { if (await act(() => api("POST", "/api/record", {action:"finish"}), r => `저장했습니다. 기준: ${r.line}` + (r.dropped ? `. 새 경로에서 먼 구간 ${r.dropped}개는 지웠으니 다시 지정하세요` : ""))) { dirty = false; loadedHash = null; } }
   else act(() => api("POST", "/api/record", {action:"start"}), "기록을 시작했습니다. RC로 한 바퀴 걸으세요"); };
 $("recx").onclick = () => act(() => api("POST", "/api/record", {action:"cancel"}), "기록을 취소했습니다");
 function tab(k) { kind = k; $("tabS").setAttribute("aria-pressed", k === "speed_sectors"); $("tabO").setAttribute("aria-pressed", k !== "speed_sectors"); show(); }

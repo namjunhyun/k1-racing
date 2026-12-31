@@ -141,7 +141,7 @@ class Handler(BaseHTTPRequestHandler):
         elif action == "cancel":
             self.core.record_cancel()
         elif action == "finish":
-            return {"dropped": len(self.core.record_finish())}
+            return {"dropped": len(self.core.record_finish()), "line": self.core.line_from}
         else:
             raise TrackError("모르는 기록 명령입니다")
 
