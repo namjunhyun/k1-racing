@@ -185,3 +185,16 @@ def test_tight_cone_is_passed_slowly_not_blocked(track, robot):
         assert q.vx > 0.05, q.mode  # 선 자리에서 MPC의 첫 명령은 가속 한계 0.5 x 0.15초까지다
         gap = min(math.hypot(a - cone.x, b - cone.y) for a, b in q.path) - cone.r - robot["body_radius"]
         assert gap > 0.2
+
+
+def test_can_stop_when_the_robot_ahead_falls(track, robot):
+    """앞 로봇이 달리다 그 자리에 넘어져도 닿기 전에 선다."""
+    robot = dict(robot, verified_vmax=2.0, decel=2.0)
+    track.speed_sectors[0]["v_max"] = 2.0
+    bot = [3.0, 0.0, 1.5]
+    planner = Planner(track, robot)
+    first = drive(track, robot, bots=[bot], seconds=12, planner=planner)[-1]
+    assert first["v"] > 1.0
+    gap = float(track.delta(first["bots"][0], first["s"]))
+    a, lag = robot["decel"], 0.45
+    assert gap - 0.7 + 1.5**2 / 8 > first["v"] * lag + first["v"] ** 2 / (2 * a)

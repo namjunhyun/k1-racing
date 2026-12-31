@@ -18,6 +18,8 @@ STEP = 0.2           # 경로 점 간격 [m]
 LATERAL_ACCEL = 1.0  # [m/s^2]
 FOLLOW_GAP = 1.2     # 몸통 사이 목표 간격 [m]
 TIGHT_GAP = 0.6      # 추월할 틈을 기다릴 때의 몸통 사이 간격 [m]
+LAG = 0.45           # 속도를 줄이라고 한 뒤 실제로 줄기까지 [s]. MuJoCo 급정지에서 잰 값
+RIVAL_BRAKE = 4.0    # 앞 로봇이 넘어지거나 급히 설 때의 감속 [m/s^2]
 SWAY = 0.15          # 옆 로봇에 밀릴 때 트랙 끝 쪽으로 더 나가도 되는 폭 [m]
 PASS_MARGIN = 1.5    # 추월 후 앞서야 하는 거리 [m]
 SIDESTEP = 0.2       # 막혔을 때 옆걸음 속도 [m/s]
@@ -180,6 +182,7 @@ class Planner:
             if cap >= min(wanted, squeeze):
                 break  # 원하는 여유로 갈 수 있다. 아니면 최소 여유로 한 번 더 찾는다.
         self._target = d_t - line[0]
+        cap = min(cap, self._safe_speed(obs, s, ds, lateral, body))
         if cap < 0.05:
             self.mpc.reset()
             if not following and v < 0.1:
@@ -289,6 +292,18 @@ class Planner:
                 free, block = ds[int(hit.argmax())], (o, gap)
         return free, block
 
+    def _safe_speed(self, obs, s, ds, lateral, body):
+        """앞에서 달리는 로봇이 갑자기 넘어져도 그 앞에서 설 수 있는 속도. 고른 길 위에 있는 로봇만 본다."""
+        limit, a = math.inf, 0.75 * self.robot["decel"]
+        for o, gap, od in obs:
+            room = gap - o.r - body
+            if o.speed <= MOVING or room <= 0 or abs(od - float(np.interp(gap, ds, lateral))) > o.r + body + 0.1:
+                continue
+            h = self.track.heading(s + gap)
+            v = max(0.0, o.vx * math.cos(h) + o.vy * math.sin(h))
+            limit = min(limit, math.sqrt((a * LAG) ** 2 + 2 * a * (room + v * v / (2 * RIVAL_BRAKE))) - a * LAG)
+        return limit
+
     def _pace(self, block, s, body):
         """앞서 달리는 로봇에 맞춘 속도. 멈춘 것이나 옆에 있는 것이면 0."""
         if block is None or block[0].speed <= MOVING or block[1] <= block[0].r + body:
@@ -296,6 +311,12 @@ class Planner:
         o, gap = block
         h = self.track.heading(s + gap)
         return max(0.0, o.vx * math.cos(h) + o.vy * math.sin(h) + 0.6 * (gap - o.r - body - TIGHT_GAP))
+
+    @staticmethod
+    def _keep(o, hard, clearance, now):
+        """MPC가 지킬 중심 간격. 이미 가까우면 더 가까워지지만 않게 하되, 움직이는 로봇에게는 몸이 닿는 거리까지 줄이지 않는다."""
+        want = hard + max(HARD_MARGIN, clearance)
+        return min(want, max(now - 0.02, hard + HARD_MARGIN) if o.speed > MOVING else now - 0.02)
 
     def _follow(self, state, pts, cap, free, horizon, obs, clearance, sec, sides):
         x, y, yaw, v, _ = state
@@ -306,7 +327,7 @@ class Planner:
                 hard = o.r + self.robot["body_radius"]
                 if gap > -0.3 or o.speed > MOVING:
                     near.append((o.x, o.y, *((o.vx, o.vy) if o.speed > MOVING else (0, 0)),
-                                 min(hard + max(HARD_MARGIN, clearance), math.hypot(o.x - x, o.y - y) - 0.02)))
+                                 self._keep(o, hard, clearance, math.hypot(o.x - x, o.y - y))))
             stop = free - 0.3 if free < horizon - 1e-6 else math.inf
             out = self.mpc.solve(state, pts, cap, stop, near, sides)
             if out:
