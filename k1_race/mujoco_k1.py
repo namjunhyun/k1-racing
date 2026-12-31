@@ -228,8 +228,8 @@ RIVAL = 4  # 상대 몸통(충돌 형상)의 모둠. 라이다에는 보이고 �
 
 @functools.lru_cache(1)
 def gait():
-    """공식 보행으로 1m/s 걷는 K1의 부품 자세. 첫 줄은 선 자세, 나머지는 한 걸음 주기. (위치, 방향, 한 주기의 거리)"""
-    k1 = K1((), payload=0)
+    """우리 보행 정책으로 2m/s 걷는 K1의 부품 자세. 첫 줄은 선 자세, 나머지는 한 걸음 주기. (위치, 방향, 한 주기의 거리)"""
+    k1 = K1((), payload=0, policy=str(ASSETS.parent.parent / "policies" / "k1_race_v1"))
     m, d = k1.model, k1.data
     ids = [b for b in range(1, m.nbody) if m.body_geomnum[b] and m.body(b).name != "world"]
     rows, joints, x = [], [], []
@@ -247,7 +247,7 @@ def gait():
         x.append(float(d.qpos[0]))
     shot()
     for i in range(400):
-        k1.step((min(1.0, 0.02 * i), 0, 0))
+        k1.step((min(2.0, 0.02 * i), 0, 0))
         if i >= 250:
             shot()
     joints = np.array(joints[1:])

@@ -24,6 +24,7 @@ from .sim import DT, demo_track
 ROOT = Path(__file__).resolve().parent.parent
 POLICY, ROBOT = str(ROOT / "policies" / "k1_race_grass_v1"), ROOT / "config" / "robot_trained.json"
 TOTAL = 17
+VMAX = 2.85  # 우리 최고 속도 설정 [m/s]. 푹신한 땅에서 실제로는 3.0까지 나간다. 3.0으로 두면 가끔 넘어진다
 CONE_EVERY, CONE_AT = 2.0, 2.2       # 콘 간격과 중심선에서의 거리 [m]
 SHY = 0.2                            # 콘 안쪽으로 더 비워 두는 폭. 몸이 좌우로 이만큼 흔들린다 [m]
 
@@ -63,7 +64,7 @@ class FieldSim(MujocoSim):
         return self.pack.down[i] > 0
 
 
-def setup(seed, laps, tmp, vmax=2.5, row=None, robot=ROBOT, policy=POLICY, rough=0.04, friction=0.4, map="demo",
+def setup(seed, laps, tmp, vmax=VMAX, row=None, robot=ROBOT, policy=POLICY, rough=0.04, friction=0.4, map="demo",
           soft=None, **kw):
     """map='kros'는 실제 대회 경기장이다. soft: 땅의 강성, 0이면 단단하다."""
     robot = dict(load_robot(robot), race_laps=laps, verified_vmax=vmax)
@@ -116,7 +117,7 @@ def main():
     ap.add_argument("--races", type=int, default=0)
     ap.add_argument("--first-seed", type=int, default=0)
     ap.add_argument("--laps", type=int, default=1)
-    ap.add_argument("--vmax", type=float, default=2.5)
+    ap.add_argument("--vmax", type=float, default=VMAX)
     ap.add_argument("--total", type=int, default=TOTAL)
     ap.add_argument("--row", type=int, help="출발 줄(0이 맨 앞). 비우면 무작위")
     ap.add_argument("--speed", type=float, nargs=2, default=SPEED, help="상대의 속도 범위 [m/s]")
