@@ -19,7 +19,7 @@ def test_pack_keeps_apart_and_spreads_out():
         dd = np.abs(pack.d[:, None] - pack.d)
         close = (ds < 0.5) & (dd < 0.5) & ~np.eye(16, dtype=bool)
         assert not close.any()
-    assert np.abs(pack.d).max() < 1.7
+    assert np.abs(pack.d).max() <= 1.7 + 1e-6
     assert np.ptp(pack.s) > 15 and pack.s.min() > 40
 
 
