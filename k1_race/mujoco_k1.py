@@ -259,11 +259,12 @@ class K1:
     """K1 한 대와 콘, 움직이는 상대가 있는 세계."""
 
     def __init__(self, cones=(), rivals=0, policy="walk_natural", payload=PAYLOAD_KG, friction=None, pose=(0, 0, 0),
-                 rough=0.0, seed=0, payload_pos=PAYLOAD_POS, venue=None, film=False):
+                 rough=0.0, seed=0, payload_pos=PAYLOAD_POS, venue=None, film=False,
+                 area=(60.0, 40.0)):
         """film: 영상을 찍을 때만 켠다. 상대의 겉모양까지 넣어 느려진다."""
         spec = mujoco.MjSpec.from_file(str(ASSETS / MODEL))
         if rough:
-            bumps(spec, rough, seed)
+            bumps(spec, rough, seed, area)
         ground = venue(spec) if venue else None
         if payload:
             r = 0.05

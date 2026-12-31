@@ -192,6 +192,7 @@ def video(path, seed, vmax, make=None, seconds=150, **kw):
              "-i", "-", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "24", str(path)], stdin=subprocess.PIPE)
         count, trace, events = [0], [], []
         track = sim.world
+        around = track.points.min(0), track.points.max(0)
         arc = [k * track.length / 156 for k in range(157)]
         edges = [[track.to_xy(q, d) for q in arc] for d in (track.width_left, -track.width_right)]
         eye = np.eye(3).ravel()
@@ -236,7 +237,7 @@ def video(path, seed, vmax, make=None, seconds=150, **kw):
         sim.step()
         sim.core.start()
         top = mujoco.MjvCamera()
-        top.lookat[:], top.distance, top.elevation, top.azimuth = [0, 0, 0], 27, -58, 90
+        top.lookat[:], top.distance, top.elevation, top.azimuth = [*np.mean(around, 0), 0], 1.1 * max(24, *np.ptp(around, 0)), -58, 90
         while sim.now < seconds and sim.step().state != "SAFE_STOP" and sim.tilt < 1:
             plan = sim.core.plan
             if len(trace) <= sim.now * 5:
